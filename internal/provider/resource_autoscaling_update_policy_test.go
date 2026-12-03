@@ -298,8 +298,9 @@ func TestAutoscalingUpdatePolicyUpdateEqualTriggersNoCall(t *testing.T) {
 	t.Parallel()
 	s := asgPolicySchema(t)
 	prior := asgBaseModel(t, s)
-	// The plan showed launch_template unknown; at apply it resolved to the
-	// recorded value, so nothing rolls. Also a policy-only change (batch size).
+	// Equal triggers with a policy-only change (batch size): nothing rolls. The
+	// plan-time unknown resolving to the recorded value is covered end to end
+	// by TestAccAutoscalingUpdatePolicy_lifecycleWithoutAWS.
 	planned := asgBaseModel(t, s)
 	planned.RollingUpdate = asgObject(t, asgAttrTypes(t, s, "rolling_update"), asgRollingUpdateModel{
 		MaxBatchSize: types.Int64Value(3), MinInstancesInService: types.Int64Null(),

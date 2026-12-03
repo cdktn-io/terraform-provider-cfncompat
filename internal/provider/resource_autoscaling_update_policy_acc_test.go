@@ -13,10 +13,13 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
+	astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	rtresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	rtterraform "github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 // These acceptance tests create real EC2 instances (t4g.nano, Graviton) in the
@@ -182,6 +185,28 @@ func testAccCheckRefreshCount(t *testing.T, name string, want int) rtresource.Te
 	}
 }
 
+// testAccCheckLatestRefreshStatus asserts the status of the group's newest
+// instance refresh (the API lists the newest first).
+func testAccCheckLatestRefreshStatus(t *testing.T, name string, want astypes.InstanceRefreshStatus) rtresource.TestCheckFunc {
+	return func(_ *rtterraform.State) error {
+		out, err := testAccASGClient(t).DescribeInstanceRefreshes(context.Background(), &autoscaling.DescribeInstanceRefreshesInput{
+			AutoScalingGroupName: aws.String(name),
+		})
+		if err != nil {
+			return err
+		}
+		if len(out.InstanceRefreshes) == 0 {
+			return fmt.Errorf("group %s has no instance refresh", name)
+		}
+		r := out.InstanceRefreshes[0]
+		if r.Status != want {
+			return fmt.Errorf("group %s: newest instance refresh %s is %s (%s), want %s",
+				name, aws.ToString(r.InstanceRefreshId), r.Status, aws.ToString(r.StatusReason), want)
+		}
+		return nil
+	}
+}
+
 func testAccCheckNoSuspendedProcesses(t *testing.T, name string) rtresource.TestCheckFunc {
 	return func(_ *rtterraform.State) error {
 		out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
@@ -238,8 +263,13 @@ func TestAccAutoscalingUpdatePolicy_rollsOnTemplateChange(t *testing.T) {
 	})
 }
 
+// Terraform wraps diagnostics at 78 columns, so the expected messages match
+// any whitespace between words.
+
 // Test (2): an AMI that cannot launch fails the refresh; AutoRollback keeps
 // the group on the old version, and the next plan shows the change again.
+// Only Auto Scaling's own rollback says "failed and was rolled back": the
+// provider's timeout rollback words it differently.
 func TestAccAutoscalingUpdatePolicy_autoRollback(t *testing.T) {
 	testAccAutoscalingPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc009")
@@ -254,7 +284,7 @@ func TestAccAutoscalingUpdatePolicy_autoRollback(t *testing.T) {
 			{Config: base.render()},
 			{
 				Config:      broken.render(),
-				ExpectError: regexp.MustCompile(`rolled back`),
+				ExpectError: regexp.MustCompile(`failed\s+and\s+was\s+rolled\s+back`),
 			},
 			{
 				Config:             broken.render(),
@@ -265,20 +295,25 @@ func TestAccAutoscalingUpdatePolicy_autoRollback(t *testing.T) {
 				// Back to the original template: the triggers match the kept
 				// state, so nothing rolls and the group is still on version 1.
 				Config: base.render(),
-				Check:  testAccCheckGroupTemplateVersion(t, name, "1"),
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					testAccCheckGroupTemplateVersion(t, name, "1"),
+					testAccCheckLatestRefreshStatus(t, name, astypes.InstanceRefreshStatusRollbackSuccessful),
+				),
 			},
 		},
 	})
 }
 
 // Test (3): the interrupt path. A Ctrl-C cannot be sent from the test harness,
-// so the timeout, which takes the same rollback path, stands in for it.
+// so the timeout, which takes the same rollback path, stands in for it. A
+// PT3M warmup keeps the two-instance refresh running past the 2-minute
+// timeout yet lets the rollback settle within the 10-minute grace period.
 func TestAccAutoscalingUpdatePolicy_timeoutRollsBack(t *testing.T) {
 	testAccAutoscalingPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc009")
 	slow := `rolling_update = {
     max_batch_size = 1
-    pause_time     = "PT1H"
+    pause_time     = "PT3M"
   }`
 	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: slow, Timeout: 120}
 	changed := base
@@ -291,7 +326,7 @@ func TestAccAutoscalingUpdatePolicy_timeoutRollsBack(t *testing.T) {
 			{Config: base.render()},
 			{
 				Config:      changed.render(),
-				ExpectError: regexp.MustCompile(`timeout of 2m0s was reached`),
+				ExpectError: regexp.MustCompile(`timeout\s+of\s+2m0s\s+was\s+reached[\s\S]*so\s+it\s+was\s+rolled\s+back`),
 			},
 			{
 				Config:             changed.render(),
@@ -300,7 +335,10 @@ func TestAccAutoscalingUpdatePolicy_timeoutRollsBack(t *testing.T) {
 			},
 			{
 				Config: base.render(),
-				Check:  testAccCheckGroupTemplateVersion(t, name, "1"),
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					testAccCheckGroupTemplateVersion(t, name, "1"),
+					testAccCheckLatestRefreshStatus(t, name, astypes.InstanceRefreshStatusRollbackSuccessful),
+				),
 			},
 		},
 	})
@@ -424,6 +462,49 @@ resource "cfncompat_autoscaling_update_policy" "asg" {
 				Check:  rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "rolling_update.max_batch_size", "3"),
 			},
 			{Config: cfg(3), PlanOnly: true},
+			{
+				// The trigger is unknown at plan (terraform_data is created in this
+				// step) and resolves to the recorded "h1": the update must roll
+				// nothing. A roll would fail here, with no credentials and no group.
+				Config: cfgUnknownTrigger("a"),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("cfncompat_autoscaling_update_policy.asg", plancheck.ResourceActionUpdate),
+					plancheck.ExpectUnknownValue("cfncompat_autoscaling_update_policy.asg", tfjsonpath.New("triggers").AtMapKey("launch_template")),
+				}},
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "triggers.launch_template", "h1"),
+					rtresource.TestCheckNoResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status"),
+				),
+			},
+			{
+				// Replacing terraform_data makes the trigger unknown again.
+				Config: cfgUnknownTrigger("b"),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue("cfncompat_autoscaling_update_policy.asg", tfjsonpath.New("triggers").AtMapKey("launch_template")),
+				}},
+				Check: rtresource.TestCheckNoResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status"),
+			},
 		},
 	})
+}
+
+func cfgUnknownTrigger(replace string) string {
+	return fmt.Sprintf(`
+provider "cfncompat" {
+  region                  = "us-east-1"
+  skip_metadata_api_check = true
+}
+
+resource "terraform_data" "lt" {
+  input            = "h1"
+  triggers_replace = [%q]
+}
+
+resource "cfncompat_autoscaling_update_policy" "asg" {
+  auto_scaling_group_name = "no-such-group"
+  launch_template = { launch_template_id = "lt-0123456789abcdef0" }
+  triggers = { launch_template = terraform_data.lt.output }
+  rolling_update = { max_batch_size = 3 }
+}
+`, replace)
 }
