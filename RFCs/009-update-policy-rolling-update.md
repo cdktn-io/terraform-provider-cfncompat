@@ -122,6 +122,7 @@ configuration error reported only when a roll actually needs AWS (lenient Config
 | Ctrl-C | Cancelling an update rolls back | Mode B: rollback, bounded wait, error. Mode A: cancel, error |
 | Refresh already running | The stack update fails [reading] | Error naming its id; it is not cancelled |
 | `timeout` expires | 36 h resource timeout | Same as Ctrl-C |
+| Polling `DescribeInstanceRefreshes` fails | Not applicable | Retried; after 15 minutes of unbroken failures, same as Ctrl-C |
 | Group has no instances | Nothing to roll [reading] | Mode A: nothing. Mode B: the desired configuration is saved with `UpdateAutoScalingGroup`, since no refresh will save it |
 | Destroy / import / drift | Nothing to delete | No-op / unsupported / Read no-op |
 

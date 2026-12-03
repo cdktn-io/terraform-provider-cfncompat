@@ -36,8 +36,14 @@ type fakeASG struct {
 	suspendErr error
 	resumeErr  error
 	pollErr    error
-	rollbackEr error
-	onPoll     func(n int)
+	// pollErrPolls > 0 limits pollErr to the first pollErrPolls polls.
+	pollErrPolls int
+	// pollHonoursCtx makes a poll fail with ctx.Err() once ctx is done, as an
+	// HTTP call in flight during Ctrl-C does.
+	pollHonoursCtx bool
+	rollbackEr     error
+	cancelErr      error
+	onPoll         func(n int)
 
 	calls       []string
 	started     *autoscaling.StartInstanceRefreshInput
@@ -84,7 +90,7 @@ func (f *fakeASG) DescribeAutoScalingGroups(_ context.Context, in *autoscaling.D
 	return &autoscaling.DescribeAutoScalingGroupsOutput{AutoScalingGroups: []astypes.AutoScalingGroup{f.group}}, nil
 }
 
-func (f *fakeASG) DescribeInstanceRefreshes(_ context.Context, in *autoscaling.DescribeInstanceRefreshesInput, _ ...func(*autoscaling.Options)) (*autoscaling.DescribeInstanceRefreshesOutput, error) {
+func (f *fakeASG) DescribeInstanceRefreshes(ctx context.Context, in *autoscaling.DescribeInstanceRefreshesInput, _ ...func(*autoscaling.Options)) (*autoscaling.DescribeInstanceRefreshesOutput, error) {
 	if len(in.InstanceRefreshIds) == 0 {
 		f.record("ListInstanceRefreshes")
 		return &autoscaling.DescribeInstanceRefreshesOutput{InstanceRefreshes: f.existing}, nil
@@ -98,9 +104,15 @@ func (f *fakeASG) DescribeInstanceRefreshes(_ context.Context, in *autoscaling.D
 		seq = f.afterRoll
 	}
 	err := f.pollErr
+	if f.pollErrPolls > 0 && n > f.pollErrPolls {
+		err = nil
+	}
 	f.mu.Unlock()
 	if f.onPoll != nil {
 		f.onPoll(n)
+	}
+	if f.pollHonoursCtx && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if err != nil {
 		return nil, err
@@ -131,6 +143,9 @@ func (f *fakeASG) StartInstanceRefresh(_ context.Context, in *autoscaling.StartI
 
 func (f *fakeASG) CancelInstanceRefresh(_ context.Context, _ *autoscaling.CancelInstanceRefreshInput, _ ...func(*autoscaling.Options)) (*autoscaling.CancelInstanceRefreshOutput, error) {
 	f.record("CancelInstanceRefresh")
+	if f.cancelErr != nil {
+		return nil, f.cancelErr
+	}
 	return &autoscaling.CancelInstanceRefreshOutput{InstanceRefreshId: aws.String(fakeRefreshID)}, nil
 }
 
@@ -206,6 +221,7 @@ func testEngine(f *fakeASG, e *fakeEC2) *asgRefreshEngine {
 	eng.pollMin, eng.pollMax = time.Millisecond, 2*time.Millisecond
 	eng.rollbackGrace = 2 * time.Second
 	eng.cleanupWait = time.Second
+	eng.pollErrorBudget = 50 * time.Millisecond
 	return eng
 }
 
@@ -343,16 +359,22 @@ func TestRollResumeAlwaysRuns(t *testing.T) {
 			t.Errorf("resumed %v after a failed start", f.resumed)
 		}
 	})
-	t.Run("poll fails", func(t *testing.T) {
+	t.Run("poll keeps failing", func(t *testing.T) {
 		t.Parallel()
 		f := newFakeASG(2)
 		f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
 		f.pollErr = errors.New("throttled for good")
-		_, err := testEngine(f, nil).Roll(context.Background(), modeBRolling())
-		if err == nil || !strings.Contains(err.Error(), "may still be running") {
+		eng := testEngine(f, nil)
+		eng.rollbackGrace = 30 * time.Millisecond
+		_, err := eng.Roll(context.Background(), modeBRolling())
+		if err == nil || !strings.Contains(err.Error(), "polling the refresh kept failing") ||
+			!strings.Contains(err.Error(), "throttled for good") {
 			t.Fatalf("error = %v", err)
 		}
-		if len(f.resumed) != 1 {
+		if !f.did("RollbackInstanceRefresh") {
+			t.Error("a refresh that cannot be polled was abandoned instead of rolled back")
+		}
+		if len(f.resumed) != 1 || !f.resumeCtxOK {
 			t.Errorf("resumed %v after a failed poll", f.resumed)
 		}
 	})
@@ -389,6 +411,78 @@ func TestRollResumeAlwaysRuns(t *testing.T) {
 			t.Error("refresh started although suspending failed")
 		}
 	})
+}
+
+func TestRollPollErrors(t *testing.T) {
+	t.Parallel()
+	t.Run("transient errors are retried", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress", "InProgress", "InProgress", "Successful"}
+		f.pollErr, f.pollErrPolls = errors.New("connection reset"), 2
+		eng := testEngine(f, nil)
+		eng.pollErrorBudget = time.Minute
+		res, err := eng.Roll(context.Background(), modeBRolling())
+		if err != nil || res.Status != "Successful" {
+			t.Fatalf("got %+v, %v; want the roll to survive two failed polls", res, err)
+		}
+		if f.did("RollbackInstanceRefresh") || f.did("CancelInstanceRefresh") {
+			t.Errorf("calls = %v", f.calls)
+		}
+	})
+	t.Run("timeout while polls fail still rolls back", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
+		f.afterRoll = []astypes.InstanceRefreshStatus{"RollbackSuccessful"}
+		f.pollErr = errors.New("connection reset")
+		eng := testEngine(f, nil)
+		eng.pollErrorBudget = time.Hour
+		eng.rollbackGrace = 30 * time.Millisecond
+		req := modeBRolling()
+		req.Timeout = 20 * time.Millisecond
+		_, err := eng.Roll(context.Background(), req)
+		if err == nil || !strings.Contains(err.Error(), "timeout of 20ms was reached") {
+			t.Fatalf("error = %v", err)
+		}
+		if !f.did("RollbackInstanceRefresh") {
+			t.Errorf("calls = %v, want a rollback", f.calls)
+		}
+	})
+	t.Run("mode A: lasting errors cancel", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
+		f.pollErr = errors.New("denied")
+		_, err := testEngine(f, nil).Roll(context.Background(), modeARolling())
+		if err == nil || !strings.Contains(err.Error(), "so it was cancelled") || !f.did("CancelInstanceRefresh") {
+			t.Fatalf("error = %v, calls = %v", err, f.calls)
+		}
+	})
+}
+
+func TestRollContextCancelDuringPoll(t *testing.T) {
+	t.Parallel()
+	f := newFakeASG(2)
+	f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
+	f.afterRoll = []astypes.InstanceRefreshStatus{"RollbackSuccessful"}
+	f.pollHonoursCtx = true
+	ctx, cancel := context.WithCancel(context.Background())
+	f.onPoll = func(n int) {
+		if n == 2 {
+			cancel()
+		}
+	}
+	res, err := testEngine(f, nil).Roll(ctx, modeBRolling())
+	if err == nil || !strings.Contains(err.Error(), "interrupted") || !strings.Contains(err.Error(), "so it was rolled back") {
+		t.Fatalf("error = %v", err)
+	}
+	if res.Status != "RollbackSuccessful" || !f.did("RollbackInstanceRefresh") {
+		t.Errorf("status = %q, calls = %v", res.Status, f.calls)
+	}
+	if !f.resumeCtxOK || len(f.resumed) != 1 {
+		t.Error("processes not resumed on a live context")
+	}
 }
 
 func TestRollContextCancelModeBRollsBack(t *testing.T) {

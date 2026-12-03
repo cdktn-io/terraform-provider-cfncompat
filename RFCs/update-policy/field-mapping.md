@@ -108,8 +108,10 @@ Cross-field checks that involve a value still unknown at plan time wait for appl
   reported (and `Successful` counts as success). If the grace period ends first, the error says the
   rollback continues in AWS.
 - Ctrl-C or `timeout` in mode A: `CancelInstanceRefresh`, then return.
-- A polling error that is not a cancellation returns an error that names the refresh, which may still
-  be running.
+- A polling error that is not a cancellation is logged and retried at the normal interval. The
+  `timeout` still applies while polls fail. Once polls have failed without a break for 15 minutes,
+  the roll is interrupted as for Ctrl-C (rollback in mode B, cancel in mode A), so a refresh that
+  cannot be observed is never left running while the suspended processes are resumed.
 
 ## 7. Edge cases and risks
 

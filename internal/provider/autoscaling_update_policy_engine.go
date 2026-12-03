@@ -43,6 +43,9 @@ const (
 	asgDefaultPollMax       = 30 * time.Second
 	asgDefaultRollbackGrace = 10 * time.Minute
 	asgDefaultCleanupWait   = 2 * time.Minute
+	// asgDefaultPollErrorBudget outlasts a throttling burst or a short network
+	// outage, after the SDK's own retries.
+	asgDefaultPollErrorBudget = 15 * time.Minute
 
 	// asgRefreshStatusSkipped is recorded in last_status when the group had no
 	// instances, so no refresh was started.
@@ -60,6 +63,9 @@ type asgRefreshEngine struct {
 	// a timeout; cleanupWait bounds resume and cancel calls made after ctx ended.
 	rollbackGrace time.Duration
 	cleanupWait   time.Duration
+	// pollErrorBudget is how long polls may keep failing before the roll is
+	// interrupted (rolled back or cancelled) instead of abandoned.
+	pollErrorBudget time.Duration
 }
 
 func newASGRefreshEngine(asg asgRefreshAPI, ec2Client launchTemplateVersionsAPI) *asgRefreshEngine {
@@ -68,8 +74,9 @@ func newASGRefreshEngine(asg asgRefreshAPI, ec2Client launchTemplateVersionsAPI)
 		ec2:           ec2Client,
 		pollMin:       asgDefaultPollMin,
 		pollMax:       asgDefaultPollMax,
-		rollbackGrace: asgDefaultRollbackGrace,
-		cleanupWait:   asgDefaultCleanupWait,
+		rollbackGrace:   asgDefaultRollbackGrace,
+		cleanupWait:     asgDefaultCleanupWait,
+		pollErrorBudget: asgDefaultPollErrorBudget,
 	}
 }
 
@@ -331,24 +338,37 @@ func (e *asgRefreshEngine) wait(ctx context.Context, req rollRequest, id string)
 	defer deadline.Stop()
 
 	lastLogged := ""
+	var failingSince time.Time
 	for {
 		r, err := e.describeRefresh(ctx, req.GroupName, id)
-		if err != nil {
-			if ctx.Err() != nil {
-				return e.interrupt(ctx, req, id, "the apply was interrupted")
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return e.interrupt(ctx, req, id, "the apply was interrupted")
+		case err != nil:
+			// The refresh keeps running in AWS whatever happens here, so a poll
+			// error is retried; only a lasting one stops the roll, through interrupt.
+			if failingSince.IsZero() {
+				failingSince = time.Now()
 			}
-			return rollResult{RefreshID: id}, fmt.Errorf("polling instance refresh %s of Auto Scaling group %q (it may "+
-				"still be running): %w", id, req.GroupName, err)
-		}
-		res := rollResult{RefreshID: id, Status: string(r.Status), StatusReason: aws.ToString(r.StatusReason)}
-		if progress := asgRefreshProgress(r); progress != lastLogged {
-			tflog.Info(ctx, "instance refresh progress", map[string]any{
-				"group": req.GroupName, "instance_refresh_id": id, "status": progress,
+			if failed := time.Since(failingSince); failed >= e.pollErrorBudget {
+				return e.interrupt(ctx, req, id, fmt.Sprintf("polling the refresh kept failing for %s (last error: %v)",
+					failed.Round(time.Second), err))
+			}
+			tflog.Warn(ctx, "polling the instance refresh failed, retrying", map[string]any{
+				"group": req.GroupName, "instance_refresh_id": id, "error": err.Error(),
 			})
-			lastLogged = progress
-		}
-		if asgRefreshTerminal(r.Status) {
-			return res, asgRefreshOutcome(req, res)
+		default:
+			failingSince = time.Time{}
+			res := rollResult{RefreshID: id, Status: string(r.Status), StatusReason: aws.ToString(r.StatusReason)}
+			if progress := asgRefreshProgress(r); progress != lastLogged {
+				tflog.Info(ctx, "instance refresh progress", map[string]any{
+					"group": req.GroupName, "instance_refresh_id": id, "status": progress,
+				})
+				lastLogged = progress
+			}
+			if asgRefreshTerminal(r.Status) {
+				return res, asgRefreshOutcome(req, res)
+			}
 		}
 
 		timer := time.NewTimer(e.jitter())
