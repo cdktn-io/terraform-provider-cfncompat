@@ -72,7 +72,7 @@ func skipMatchingSeesTriggers(changed []string) bool {
 // translateRollingUpdate maps a RollingUpdate onto refresh preferences against
 // the live desired capacity (RFCs/update-policy/field-mapping.md has the
 // maths); skip is true when the group has no instances.
-func translateRollingUpdate(desired int32, spec rollingUpdateSpec) (prefs *astypes.RefreshPreferences, skip bool) {
+func translateRollingUpdate(desired int32, spec rollingUpdateSpec, groupPolicy *astypes.InstanceMaintenancePolicy) (prefs *astypes.RefreshPreferences, skip bool) {
 	if desired <= 0 {
 		return nil, true
 	}
@@ -105,6 +105,10 @@ func translateRollingUpdate(desired int32, spec rollingUpdateSpec) (prefs *astyp
 		batchPct := 100 + (100*min(b, d)+d-1)/d
 		maxHealthy := min(int64(200), minHealthy+100, batchPct)
 		prefs.MaxHealthyPercentage = aws.Int32(int32(maxHealthy))
+	} else if groupPolicy != nil && groupPolicy.MaxHealthyPercentage != nil && *groupPolicy.MaxHealthyPercentage >= 0 {
+		// An omitted Max would take the maintenance policy's and launch first;
+		// 100 keeps terminate-then-launch, and Min is below 100 here.
+		prefs.MaxHealthyPercentage = aws.Int32(100)
 	}
 
 	return prefs, false

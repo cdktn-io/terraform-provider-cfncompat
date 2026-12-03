@@ -50,7 +50,7 @@ func TestTranslateRollingUpdate(t *testing.T) {
 			t.Parallel()
 			prefs, skip := translateRollingUpdate(tc.desired, rollingUpdateSpec{
 				MaxBatchSize: tc.batch, MinInstancesInService: tc.minIn, PauseTime: tc.pause,
-			})
+			}, nil)
 			if skip {
 				t.Fatal("skip = true, want false")
 			}
@@ -87,7 +87,7 @@ func TestTranslateRollingUpdate(t *testing.T) {
 
 func TestTranslateRollingUpdateEmptyGroup(t *testing.T) {
 	t.Parallel()
-	prefs, skip := translateRollingUpdate(0, rollingUpdateSpec{MaxBatchSize: 1})
+	prefs, skip := translateRollingUpdate(0, rollingUpdateSpec{MaxBatchSize: 1}, nil)
 	if !skip || prefs != nil {
 		t.Errorf("D=0: got prefs %v skip %v, want nil, true", prefs, skip)
 	}
@@ -95,9 +95,43 @@ func TestTranslateRollingUpdateEmptyGroup(t *testing.T) {
 
 func TestTranslateRollingUpdateReplaceMatching(t *testing.T) {
 	t.Parallel()
-	prefs, _ := translateRollingUpdate(4, rollingUpdateSpec{MaxBatchSize: 1, ReplaceMatching: true})
+	prefs, _ := translateRollingUpdate(4, rollingUpdateSpec{MaxBatchSize: 1, ReplaceMatching: true}, nil)
 	if prefs.SkipMatching == nil || *prefs.SkipMatching {
 		t.Errorf("SkipMatching = %v, want an explicit false so instances matching the template are replaced too", prefs.SkipMatching)
+	}
+}
+
+func TestTranslateRollingUpdateMaintenancePolicy(t *testing.T) {
+	t.Parallel()
+	policy := &astypes.InstanceMaintenancePolicy{MinHealthyPercentage: aws.Int32(90), MaxHealthyPercentage: aws.Int32(150)}
+	cases := []struct {
+		name         string
+		desired      int32
+		batch, minIn int64
+		policy       *astypes.InstanceMaintenancePolicy
+		wantMax      int32 // -1 means omitted
+	}{
+		{name: "policy Max would apply to an omitted Max: send 100", desired: 4, batch: 1, policy: policy, wantMax: 100},
+		{name: "B >= D, M=0: Min 0, Max 100", desired: 2, batch: 4, policy: policy, wantMax: 100},
+		{name: "computed Max is kept", desired: 4, batch: 2, minIn: 3, policy: policy, wantMax: 150},
+		{name: "cleared policy Max (-1) keeps the omission", desired: 4, batch: 1,
+			policy: &astypes.InstanceMaintenancePolicy{MinHealthyPercentage: aws.Int32(-1), MaxHealthyPercentage: aws.Int32(-1)}, wantMax: -1},
+		{name: "policy without Max keeps the omission", desired: 4, batch: 1, policy: &astypes.InstanceMaintenancePolicy{}, wantMax: -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			prefs, _ := translateRollingUpdate(tc.desired, rollingUpdateSpec{MaxBatchSize: tc.batch, MinInstancesInService: tc.minIn}, tc.policy)
+			switch {
+			case tc.wantMax == -1 && prefs.MaxHealthyPercentage != nil:
+				t.Errorf("MaxHealthyPercentage = %d, want omitted", *prefs.MaxHealthyPercentage)
+			case tc.wantMax != -1 && aws.ToInt32(prefs.MaxHealthyPercentage) != tc.wantMax:
+				t.Errorf("MaxHealthyPercentage = %v, want %d", prefs.MaxHealthyPercentage, tc.wantMax)
+			}
+			if prefs.MaxHealthyPercentage != nil && *prefs.MaxHealthyPercentage-aws.ToInt32(prefs.MinHealthyPercentage) > 100 {
+				t.Errorf("Min %d / Max %d breaks the API's constraints", aws.ToInt32(prefs.MinHealthyPercentage), *prefs.MaxHealthyPercentage)
+			}
+		})
 	}
 }
 

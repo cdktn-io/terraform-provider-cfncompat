@@ -144,7 +144,7 @@ func (e *asgRefreshEngine) Roll(ctx context.Context, req rollRequest) (result ro
 	var suspend []string
 	strategy := astypes.RefreshStrategyRolling
 	if req.RollingUpdate != nil {
-		prefs, _ = translateRollingUpdate(capacity, *req.RollingUpdate)
+		prefs, _ = translateRollingUpdate(capacity, *req.RollingUpdate, group.InstanceMaintenancePolicy)
 		var already []string
 		for _, p := range group.SuspendedProcesses {
 			already = append(already, aws.ToString(p.ProcessName))

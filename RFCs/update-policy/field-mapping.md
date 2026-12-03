@@ -59,6 +59,13 @@ with `UpdateAutoScalingGroup`, because no refresh will save it. `last_status` is
 
 Every row satisfies the API's constraints: Max in 100..200 and Max - Min <= 100.
 
+**Group maintenance policy.** An omitted `MaxHealthyPercentage` defaults to the group's
+`InstanceMaintenancePolicy` value when one is set [cited, `RefreshPreferences`], which would make the
+refresh launch first (or be refused when that Max minus the translated Min exceeds 100). So when the
+group's policy sets a Max (not -1) and the table above omits Max, `MaxHealthyPercentage = 100` is sent
+instead. Min is below 100 in that case, so Auto Scaling can honour both bounds and terminates before
+it launches, as CloudFormation does.
+
 ## 3. `AutoScalingInstanceRefresh` (passed through)
 
 Each field maps 1:1 to `RefreshPreferences`. CloudFormation's defaults differ from the API's, so they

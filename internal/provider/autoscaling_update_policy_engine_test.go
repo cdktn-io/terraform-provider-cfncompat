@@ -283,6 +283,19 @@ func TestRollModeBSuccessWireShape(t *testing.T) {
 	}
 }
 
+func TestRollRollingUpdateReadsMaintenancePolicy(t *testing.T) {
+	t.Parallel()
+	f := newFakeASG(4)
+	f.statuses = []astypes.InstanceRefreshStatus{"Successful"}
+	f.group.InstanceMaintenancePolicy = &astypes.InstanceMaintenancePolicy{MinHealthyPercentage: aws.Int32(90), MaxHealthyPercentage: aws.Int32(150)}
+	if _, err := testEngine(f, nil).Roll(context.Background(), modeBRolling()); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.started.Preferences; aws.ToInt32(p.MinHealthyPercentage) != 75 || aws.ToInt32(p.MaxHealthyPercentage) != 100 {
+		t.Errorf("Min/Max = %v/%v, want 75/100 so the policy's Max 150 does not apply", p.MinHealthyPercentage, p.MaxHealthyPercentage)
+	}
+}
+
 func TestRollModeANoDesiredConfiguration(t *testing.T) {
 	t.Parallel()
 	f := newFakeASG(2)
