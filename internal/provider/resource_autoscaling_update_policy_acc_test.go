@@ -316,6 +316,26 @@ func testAccCheckLatestRefreshStatus(t *testing.T, name string, want astypes.Ins
 	}
 }
 
+// testAccCheckLatestRefreshSkipMatching asserts the SkipMatching preference of
+// the group's newest instance refresh.
+func testAccCheckLatestRefreshSkipMatching(t *testing.T, name string, want bool) rtresource.TestCheckFunc {
+	return func(_ *rtterraform.State) error {
+		out, err := testAccASGClient(t).DescribeInstanceRefreshes(context.Background(), &autoscaling.DescribeInstanceRefreshesInput{
+			AutoScalingGroupName: aws.String(name),
+		})
+		if err != nil {
+			return err
+		}
+		if len(out.InstanceRefreshes) == 0 || out.InstanceRefreshes[0].Preferences == nil {
+			return fmt.Errorf("group %s has no instance refresh with preferences", name)
+		}
+		if got := aws.ToBool(out.InstanceRefreshes[0].Preferences.SkipMatching); got != want {
+			return fmt.Errorf("group %s: newest instance refresh has SkipMatching %t, want %t", name, got, want)
+		}
+		return nil
+	}
+}
+
 func testAccCheckNoSuspendedProcesses(t *testing.T, name string) rtresource.TestCheckFunc {
 	return func(_ *rtterraform.State) error {
 		out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
@@ -890,6 +910,7 @@ func TestAccAutoscalingUpdatePolicy_subnetChangeReplaces(t *testing.T) {
 					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status", "Successful"),
 					testAccCheckRefreshCount(t, name, 1),
 					testAccCheckGroupTemplateVersion(t, name, "1"),
+					testAccCheckLatestRefreshSkipMatching(t, name, false),
 					testAccCheckReplacedByRefresh(t, name, "subnet change", &before),
 				),
 			},
