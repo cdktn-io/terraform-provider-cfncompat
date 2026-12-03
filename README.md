@@ -21,7 +21,7 @@ The `cfncompat` provider fills this gap by exposing CloudFormation intrinsic fun
 
 `cfncompat_custom_resource` emulates the CloudFormation engine's side of the [custom resource protocol](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/crpg-ref.html): it delivers Create/Update/Delete events to Lambda or SNS service tokens and polls a pre-signed S3 `ResponseURL` for the handler response — so existing CloudFormation custom-resource handlers (including CDK's provider framework and `AwsCustomResource`) work unmodified. Requires AWS credentials (see provider configuration) and a response bucket (`custom_resource_bucket` provider attribute or per-resource `response_bucket`). See [`RFCs/005-custom-resource-polyfill.md`](RFCs/005-custom-resource-polyfill.md) for the design.
 
-`cfncompat_autoscaling_update_policy` polyfills the two CloudFormation update policies that roll an Auto Scaling group's instances: when the group's roll triggers change it runs one EC2 Auto Scaling instance refresh and waits for it, carrying the new launch template as the refresh's desired configuration with `AutoRollback`, so a failed roll leaves the old fleet and the old group configuration, as a CloudFormation rollback does. It never rolls on create, rolls only when the apply-time triggers differ, rolls back on Ctrl-C or timeout, and refuses to run beside a refresh it did not start. The signal-dependent fields (`WaitOnResourceSignals`, `MinSuccessfulInstancesPercent`) are not supported yet. Implemented, not yet verified on AWS; see [`RFCs/009-update-policy-rolling-update.md`](RFCs/009-update-policy-rolling-update.md) for the design.
+`cfncompat_autoscaling_update_policy` polyfills the two CloudFormation update policies that roll an Auto Scaling group's instances: when the group's roll triggers change it runs one EC2 Auto Scaling instance refresh and waits for it, carrying the new launch template as the refresh's desired configuration with `AutoRollback`, so a failed roll leaves the old fleet and the old group configuration, as a CloudFormation rollback does. It never rolls on create, rolls only when the apply-time triggers differ, rolls back on Ctrl-C or timeout, and refuses to run beside a refresh it did not start. Not supported yet: the signal-dependent fields `WaitOnResourceSignals` and `MinSuccessfulInstancesPercent`, and `MinActiveInstancesPercent`, which has no faithful translation (RFC 009 §7). Implemented, not yet verified on AWS; see [`RFCs/009-update-policy-rolling-update.md`](RFCs/009-update-policy-rolling-update.md) for the design.
 
 Provider AWS configuration follows the terraform-provider-awscc schema (static credentials, profile, shared config files, `assume_role`, `assume_role_with_web_identity`, endpoint overrides) and is fully optional: provider functions never need it.
 
@@ -143,7 +143,8 @@ TF_ACC=1 CFNCOMPAT_TEST_AWS=1 CFNCOMPAT_TEST_SSM_SECURE_NAME=/cfncompat/acctest/
 # The Auto Scaling update policy — launches t4g.nano instances in the default VPC (tens of minutes)
 TF_ACC=1 CFNCOMPAT_TEST_AWS=1 go test -timeout 3h -run TestAccAutoscalingUpdatePolicy ./internal/provider/
 
-# Its emulator plumbing test — needs Docker and the local aws-emulator image, no AWS
+# Its emulator plumbing test — needs Docker and the aws-emulator:1.0.1029 image, no AWS.
+# The image is maintainer-local and not distributed; without it the test skips.
 CFNCOMPAT_TEST_EMULATOR=1 go test -run TestEmulatorAutoscalingUpdatePolicyPlumbing ./internal/provider/
 
 # The custom-resource protocol — needs a deployed handler and its response bucket

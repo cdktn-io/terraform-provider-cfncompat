@@ -173,11 +173,14 @@ permissions `ec2:RunInstances`, `ec2:CreateTags` and `iam:PassRole` for an insta
   comparison with no AWS call when equal; every terminal status; resume on every path; rollback on
   Ctrl-C and on timeout, cancel in mode A; refusing an active refresh, including one that wins the
   race to `StartInstanceRefresh`; prior state kept on error; `$Latest` and SSM-alias AMI refusal.
-- **Acceptance without AWS** (`TF_ACC=1`): create, a policy-only change, an empty re-plan and the
-  one-of validation run through the real CLI with no AWS call (passes on Terraform 1.17 and OpenTofu 1.13).
-- **Emulator** (`CFNCOMPAT_TEST_EMULATOR=1`, Docker): wire shape and polling only, never fidelity.
-  It creates a group, rolls it to a resolved version, refuses a refresh started outside, and drives
-  the timeout rollback call. Emulators do not model health percentages, batch sizing or rollback.
+- **Acceptance without AWS** (`TF_ACC=1`): create, a policy-only change, an empty re-plan, the
+  one-of validation, and a trigger that is unknown at plan and resolves to the recorded value run
+  through the real CLI with no AWS call (passes on Terraform 1.17 and OpenTofu 1.13).
+- **Emulator** (`CFNCOMPAT_TEST_EMULATOR=1`, Docker, a maintainer-local image that is not
+  distributed): wire shape and polling only, never fidelity. It creates a group, rolls it to a
+  resolved version, refuses a refresh started outside, and drives the timeout rollback until the
+  emulator reports `RollbackSuccessful`. Emulators do not model health percentages or batch sizing,
+  and their rollback is not evidence of AWS's.
 - **Acceptance, real AWS** (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1`, launches t4g.nano instances): (1) a
   template change rolls and the next plan is empty; (2) an AMI that cannot launch is rolled back and
   the change stays planned; (3) the timeout rollback path, standing in for Ctrl-C, which the harness

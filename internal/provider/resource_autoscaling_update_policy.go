@@ -127,8 +127,9 @@ func (r *AutoscalingUpdatePolicyResource) Schema(_ context.Context, _ resource.S
 			"the same change and the next apply retries. Ctrl-C and `timeout` roll back (or cancel, without a desired " +
 			"configuration). A refresh already running on the group is an error; it is never cancelled. Read and " +
 			"destroy are no-ops and import is not supported.\n\n" +
-			"**Not yet supported:** `WaitOnResourceSignals`, `MinSuccessfulInstancesPercent` and " +
-			"`MinActiveInstancesPercent` (they depend on a cfn-signal equivalent, which is a separate design).\n\n" +
+			"**Not yet supported:** `WaitOnResourceSignals` and `MinSuccessfulInstancesPercent` (they depend on a " +
+			"cfn-signal equivalent, which is a separate design), and `MinActiveInstancesPercent` (no faithful " +
+			"translation; see RFC 009 §7).\n\n" +
 			"**IAM** for the Terraform runner: `autoscaling:DescribeAutoScalingGroups`, `DescribeInstanceRefreshes`, " +
 			"`StartInstanceRefresh`, `CancelInstanceRefresh`, `RollbackInstanceRefresh`, `SuspendProcesses`, " +
 			"`ResumeProcesses`, `UpdateAutoScalingGroup` (used only for a group with no instances), and " +

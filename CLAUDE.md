@@ -47,7 +47,7 @@ CFNCOMPAT_TEST_LAMBDA_ARN=...       # TestAccCustomResource: a deployed CFN cust
 CFNCOMPAT_TEST_RESPONSE_BUCKET=...  # TestAccCustomResource: the bucket its pre-signed ResponseURL points at
 ```
 
-Credentials come from the environment as usual (e.g. `aws-vault exec`). `CFNCOMPAT_TEST_EMULATOR=1` runs the update policy's emulator plumbing test (Docker and the local `aws-emulator:1.0.1029` image; wire shape and polling only, no AWS). The terratest end-to-end suite under `integ/` has its own gate, `CFNCOMPAT_E2E_AWS=1`.
+Credentials come from the environment as usual (e.g. `aws-vault exec`). `CFNCOMPAT_TEST_EMULATOR=1` runs the update policy's emulator plumbing test (Docker and the `aws-emulator:1.0.1029` image, which is maintainer-local and not distributed, so the test skips elsewhere; wire shape and polling only, no AWS). The terratest end-to-end suite under `integ/` has its own gate, `CFNCOMPAT_E2E_AWS=1`.
 
 Run a single test:
 

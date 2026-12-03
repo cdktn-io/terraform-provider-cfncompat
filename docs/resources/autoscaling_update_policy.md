@@ -6,7 +6,7 @@ description: |-
   Polyfills CloudFormation's AutoScalingRollingUpdate and AutoScalingInstanceRefresh update policies https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-updatepolicy.html for an Auto Scaling group managed elsewhere (typically awscc_autoscaling_auto_scaling_group). When the values in triggers change, an update runs one EC2 Auto Scaling instance refresh and waits for a terminal status; resources that depend on this one wait for the roll, as dependents of the group do in CloudFormation. See RFCs/009-update-policy-rolling-update.md for the design.
   Owning the configuration switch. When launch_template or mixed_instances_policy_json is set, the refresh carries it as its desired configuration with AutoRollback on: Auto Scaling saves it on the group only when the refresh succeeds, and rolls replaced instances back when it fails, which is what a CloudFormation rollback does. Add lifecycle { ignore_changes = [launch_template, mixed_instances_policy] } to the group so that it does not switch the template first. Without either attribute (for example a launch-configuration group) the refresh rolls to whatever the group already has, with no rollback.
   Lifecycle. Create records state and never rolls (CloudFormation does not roll on create). An update rolls only when triggers differ from the prior state, compared with apply-time values; a change to the policy alone just updates state. If the roll fails the prior state is kept, so the next plan shows the same change and the next apply retries. Ctrl-C and timeout roll back (or cancel, without a desired configuration). A refresh already running on the group is an error; it is never cancelled. Read and destroy are no-ops and import is not supported.
-  Not yet supported: WaitOnResourceSignals, MinSuccessfulInstancesPercent and MinActiveInstancesPercent (they depend on a cfn-signal equivalent, which is a separate design).
+  Not yet supported: WaitOnResourceSignals and MinSuccessfulInstancesPercent (they depend on a cfn-signal equivalent, which is a separate design), and MinActiveInstancesPercent (no faithful translation; see RFC 009 §7).
   IAM for the Terraform runner: autoscaling:DescribeAutoScalingGroups, DescribeInstanceRefreshes, StartInstanceRefresh, CancelInstanceRefresh, RollbackInstanceRefresh, SuspendProcesses, ResumeProcesses, UpdateAutoScalingGroup (used only for a group with no instances), and ec2:DescribeLaunchTemplateVersions; with a desired configuration also the launch-template usage permissions (ec2:RunInstances, ec2:CreateTags, iam:PassRole). A refresh can take hours: use credentials that refresh themselves (an assume_role provider block), not a fixed session.
 ---
 
@@ -18,7 +18,7 @@ Polyfills CloudFormation's `AutoScalingRollingUpdate` and `AutoScalingInstanceRe
 
 **Lifecycle.** Create records state and never rolls (CloudFormation does not roll on create). An update rolls only when `triggers` differ from the prior state, compared with apply-time values; a change to the policy alone just updates state. If the roll fails the prior state is kept, so the next plan shows the same change and the next apply retries. Ctrl-C and `timeout` roll back (or cancel, without a desired configuration). A refresh already running on the group is an error; it is never cancelled. Read and destroy are no-ops and import is not supported.
 
-**Not yet supported:** `WaitOnResourceSignals`, `MinSuccessfulInstancesPercent` and `MinActiveInstancesPercent` (they depend on a cfn-signal equivalent, which is a separate design).
+**Not yet supported:** `WaitOnResourceSignals` and `MinSuccessfulInstancesPercent` (they depend on a cfn-signal equivalent, which is a separate design), and `MinActiveInstancesPercent` (no faithful translation; see RFC 009 §7).
 
 **IAM** for the Terraform runner: `autoscaling:DescribeAutoScalingGroups`, `DescribeInstanceRefreshes`, `StartInstanceRefresh`, `CancelInstanceRefresh`, `RollbackInstanceRefresh`, `SuspendProcesses`, `ResumeProcesses`, `UpdateAutoScalingGroup` (used only for a group with no instances), and `ec2:DescribeLaunchTemplateVersions`; with a desired configuration also the launch-template usage permissions (`ec2:RunInstances`, `ec2:CreateTags`, `iam:PassRole`). A refresh can take hours: use credentials that refresh themselves (an `assume_role` provider block), not a fixed session.
 
@@ -125,7 +125,7 @@ output "group_name" {
 ### Required
 
 - `auto_scaling_group_name` (String) Name of the Auto Scaling group to roll. Changing it replaces this resource (no roll).
-- `triggers` (Map of String) The CloudFormation roll-trigger properties of the group rendered as strings (for RollingUpdate: launch configuration, launch template, subnets, placement group; for InstanceRefresh also the mixed instances policy and availability zones). A change in any value rolls the group.
+- `triggers` (Map of String) The CloudFormation roll-trigger properties of the group rendered as strings (for RollingUpdate: launch configuration, launch template, subnets, placement group; for InstanceRefresh also the mixed instances policy and availability zones). A change in any value rolls the group. With `rolling_update`, skip matching is used only when `launch_template` is the sole changed key: any other changed key replaces every instance, as CloudFormation does.
 
 ### Optional
 
