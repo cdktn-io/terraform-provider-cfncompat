@@ -200,6 +200,18 @@ func testAccCloudControlUpdateGroup(t *testing.T, name string, ops []map[string]
 	// The handler also reads back both the template id and name, then refuses
 	// a template change carrying both ("must contain either launchTemplateId or
 	// LaunchTemplateName"), so a patch touching the template drops the name.
+	// Likewise it reads back the zones of the old subnets and refuses new subnets
+	// beside them ("availability zones ... do not match"), so a subnet change drops them.
+	for _, op := range ops {
+		if op["path"] == "/VPCZoneIdentifier" {
+			for _, k := range []string{"AvailabilityZones", "AvailabilityZoneIds"} {
+				if _, ok := model[k]; ok {
+					ops = append(ops, map[string]any{"op": "remove", "path": "/" + k})
+				}
+			}
+			break
+		}
+	}
 	if lt, ok := model["LaunchTemplate"].(map[string]any); ok && lt["LaunchTemplateId"] != nil && lt["LaunchTemplateName"] != nil {
 		for _, op := range ops {
 			if p, _ := op["path"].(string); strings.HasPrefix(p, "/LaunchTemplate/") {
@@ -608,21 +620,53 @@ func TestAccAutoscalingUpdatePolicy_scaleInProtected(t *testing.T) {
 	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: testAccRollingBody, Protected: true}
 	changed := base
 	changed.InstanceType = "t4g.micro"
+	var before []string
 
 	rtresource.Test(t, rtresource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		ExternalProviders:        testAccAutoscalingExternalProviders,
 		Steps: []rtresource.TestStep{
-			{Config: base.render()},
+			{
+				Config: base.render(),
+				Check:  testAccCaptureGroupInstances(t, name, &before),
+			},
 			{
 				Config: changed.render(),
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status", "Successful"),
 					testAccCheckGroupTemplateVersion(t, name, "2"),
+					testAccCheckReplacedByRefresh(t, name, &before),
 				),
+			},
+			{
+				// The Cloud Control delete handler waits for protected instances
+				// that never terminate, so the protection is lifted before destroy.
+				PreConfig: func() { testAccUnprotectInstances(t, name) },
+				Config:    changed.render(),
 			},
 		},
 	})
+}
+
+func testAccUnprotectInstances(t *testing.T, name string) {
+	ctx := context.Background()
+	client := testAccASGClient(t)
+	out, err := client.DescribeAutoScalingGroups(ctx, &autoscaling.DescribeAutoScalingGroupsInput{AutoScalingGroupNames: []string{name}})
+	if err != nil || len(out.AutoScalingGroups) != 1 {
+		t.Fatalf("describing group %s: %v", name, err)
+	}
+	var ids []string
+	for _, i := range out.AutoScalingGroups[0].Instances {
+		ids = append(ids, aws.ToString(i.InstanceId))
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if _, err := client.SetInstanceProtection(ctx, &autoscaling.SetInstanceProtectionInput{
+		AutoScalingGroupName: aws.String(name), InstanceIds: ids, ProtectedFromScaleIn: aws.Bool(false),
+	}); err != nil {
+		t.Fatalf("lifting scale-in protection in group %s: %v", name, err)
+	}
 }
 
 // Test (6): an awscc (Cloud Control) group update that switches the template
@@ -752,21 +796,27 @@ func TestAccAutoscalingUpdatePolicy_subnetChangeReplaces(t *testing.T) {
 
 func testAccCaptureGroupInstances(t *testing.T, name string, into *[]string) rtresource.TestCheckFunc {
 	return func(_ *rtterraform.State) error {
-		out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
-			AutoScalingGroupNames: []string{name},
-		})
-		if err != nil {
-			return err
+		// The group exists before its instances launch: wait for the full count.
+		for end := time.Now().Add(5 * time.Minute); ; time.Sleep(10 * time.Second) {
+			out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
+				AutoScalingGroupNames: []string{name},
+			})
+			if err != nil {
+				return err
+			}
+			g := out.AutoScalingGroups[0]
+			*into = nil
+			for _, i := range g.Instances {
+				*into = append(*into, aws.ToString(i.InstanceId))
+			}
+			if len(*into) > 0 && len(*into) == int(aws.ToInt32(g.DesiredCapacity)) {
+				t.Logf("group %s instances before the change: %v", name, *into)
+				return nil
+			}
+			if time.Now().After(end) {
+				return fmt.Errorf("group %s has %d instances, want %d", name, len(*into), aws.ToInt32(g.DesiredCapacity))
+			}
 		}
-		*into = nil
-		for _, i := range out.AutoScalingGroups[0].Instances {
-			*into = append(*into, aws.ToString(i.InstanceId))
-		}
-		t.Logf("group %s instances before the change: %v", name, *into)
-		if len(*into) == 0 {
-			return fmt.Errorf("group %s has no instances", name)
-		}
-		return nil
 	}
 }
 
