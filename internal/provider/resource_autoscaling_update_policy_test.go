@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -470,5 +471,121 @@ func TestAutoscalingUpdatePolicyReadDeleteNoOp(t *testing.T) {
 	}
 	if _, ok := any(r).(resource.ResourceWithImportState); ok {
 		t.Error("import must not be supported")
+	}
+}
+
+// instance_refresh is read from the Terraform model field by field, so each
+// preference gets a distinct value that a mis-wiring would show.
+func TestAutoscalingUpdatePolicyUpdateInstanceRefreshPreferences(t *testing.T) {
+	t.Parallel()
+	s := asgPolicySchema(t)
+	irTypes := asgAttrTypes(t, s, "instance_refresh")
+	prefObj, ok := irTypes["preferences"].(basetypes.ObjectType)
+	if !ok {
+		t.Fatal("preferences is not an object")
+	}
+	prefTypes := prefObj.AttrTypes
+	alarmObj, ok := prefTypes["alarm_specification"].(basetypes.ObjectType)
+	if !ok {
+		t.Fatal("alarm_specification is not an object")
+	}
+	alarmTypes := alarmObj.AttrTypes
+	checkpoints, _ := types.ListValueFrom(context.Background(), types.Int64Type, []int64{20, 60, 100})
+	alarms, _ := types.ListValueFrom(context.Background(), types.StringType, []string{"cpu-high", "5xx"})
+	prefs := asgObject(t, prefTypes, asgRefreshPreferencesModel{
+		MinHealthyPercentage: types.Int64Value(80), MaxHealthyPercentage: types.Int64Value(130),
+		InstanceWarmup: types.Int64Value(45), SkipMatching: types.BoolValue(false),
+		CheckpointPercentages: checkpoints, CheckpointDelay: types.Int64Value(600), BakeTime: types.Int64Value(900),
+		AlarmSpecification:        asgObject(t, alarmTypes, asgAlarmSpecificationModel{Alarms: alarms}),
+		ScaleInProtectedInstances: types.StringValue("Wait"), StandbyInstances: types.StringValue("Terminate"),
+	})
+
+	f := newFakeASG(3)
+	f.statuses = []astypes.InstanceRefreshStatus{"Successful"}
+	r := &AutoscalingUpdatePolicyResource{engine: testEngine(f, nil)}
+	prior := asgBaseModel(t, s)
+	prior.RollingUpdate = types.ObjectNull(asgAttrTypes(t, s, "rolling_update"))
+	prior.InstanceRefresh = asgObject(t, irTypes, asgInstanceRefreshModel{Strategy: types.StringValue("ReplaceRootVolume"), Preferences: prefs})
+	planned := prior
+	planned.Triggers = asgTriggers(t, map[string]string{"launch_template": "h2", "vpc_zone_identifier": "subnet-b"})
+	planned.LastInstanceRefreshID, planned.LastStatus, planned.LastStatusReason = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+
+	resp, _ := runUpdate(t, r, s, prior, planned)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	in := f.started
+	if in == nil {
+		t.Fatal("no refresh started")
+	}
+	if in.Strategy != astypes.RefreshStrategyReplaceRootVolume {
+		t.Errorf("Strategy = %q", in.Strategy)
+	}
+	p := in.Preferences
+	checks := []struct {
+		name      string
+		got, want any
+	}{
+		{"MinHealthyPercentage", aws.ToInt32(p.MinHealthyPercentage), int32(80)},
+		{"MaxHealthyPercentage", aws.ToInt32(p.MaxHealthyPercentage), int32(130)},
+		{"InstanceWarmup", aws.ToInt32(p.InstanceWarmup), int32(45)},
+		{"SkipMatching set", p.SkipMatching != nil, true},
+		{"SkipMatching", aws.ToBool(p.SkipMatching), false},
+		{"CheckpointPercentages", p.CheckpointPercentages, []int32{20, 60, 100}},
+		{"CheckpointDelay", aws.ToInt32(p.CheckpointDelay), int32(600)},
+		{"BakeTime", aws.ToInt32(p.BakeTime), int32(900)},
+		{"ScaleInProtectedInstances", p.ScaleInProtectedInstances, astypes.ScaleInProtectedInstancesWait},
+		{"StandbyInstances", p.StandbyInstances, astypes.StandbyInstancesTerminate},
+		{"AutoRollback", aws.ToBool(p.AutoRollback), true},
+	}
+	for _, c := range checks {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+	if p.AlarmSpecification == nil || !reflect.DeepEqual(p.AlarmSpecification.Alarms, []string{"cpu-high", "5xx"}) {
+		t.Errorf("AlarmSpecification = %+v", p.AlarmSpecification)
+	}
+	if f.did("SuspendProcesses") {
+		t.Error("instance_refresh suspends nothing")
+	}
+}
+
+func TestAutoscalingUpdatePolicyUpdateMixedInstancesPolicy(t *testing.T) {
+	t.Parallel()
+	s := asgPolicySchema(t)
+	f := newFakeASG(2)
+	f.statuses = []astypes.InstanceRefreshStatus{"Successful"}
+	r := &AutoscalingUpdatePolicyResource{engine: testEngine(f, &fakeEC2{latest: 8})}
+	prior := asgBaseModel(t, s)
+	prior.LaunchTemplate = types.ObjectNull(asgAttrTypes(t, s, "launch_template"))
+	prior.MixedInstancesPolicyJSON = types.StringValue(`{"InstancesDistribution": {"OnDemandBaseCapacity": 1},
+		"LaunchTemplate": {"LaunchTemplateSpecification": {"LaunchTemplateName": "web"},
+		"Overrides": [{"InstanceType": "t4g.small"}, {"InstanceType": "t4g.medium"}]}}`)
+	planned := prior
+	planned.Triggers = asgTriggers(t, map[string]string{"launch_template": "h2", "vpc_zone_identifier": "subnet-a"})
+	planned.LastInstanceRefreshID, planned.LastStatus, planned.LastStatusReason = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+
+	resp, _ := runUpdate(t, r, s, prior, planned)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if f.started == nil || f.started.DesiredConfiguration == nil || f.started.DesiredConfiguration.MixedInstancesPolicy == nil {
+		t.Fatalf("no mixed instances policy in the desired configuration: %+v", f.started)
+	}
+	mip := f.started.DesiredConfiguration.MixedInstancesPolicy
+	if f.started.DesiredConfiguration.LaunchTemplate != nil {
+		t.Error("launch_template must not be sent beside the mixed instances policy")
+	}
+	spec := mip.LaunchTemplate.LaunchTemplateSpecification
+	if aws.ToString(spec.LaunchTemplateName) != "web" || aws.ToString(spec.Version) != "8" {
+		t.Errorf("launch template spec = %+v, want web pinned to 8", spec)
+	}
+	if len(mip.LaunchTemplate.Overrides) != 2 || aws.ToString(mip.LaunchTemplate.Overrides[1].InstanceType) != "t4g.medium" ||
+		mip.InstancesDistribution == nil || aws.ToInt32(mip.InstancesDistribution.OnDemandBaseCapacity) != 1 {
+		t.Errorf("mixed instances policy not carried as given: %+v", mip)
+	}
+	if !aws.ToBool(f.started.Preferences.AutoRollback) {
+		t.Error("a mixed instances policy is a desired configuration: AutoRollback expected")
 	}
 }
