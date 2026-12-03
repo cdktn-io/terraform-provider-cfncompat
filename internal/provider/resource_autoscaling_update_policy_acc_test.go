@@ -5,15 +5,21 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
+	"github.com/aws/aws-sdk-go-v2/service/cloudcontrol"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	rtresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -49,6 +55,8 @@ type testAccASGConfig struct {
 	Timeout        int
 	WithoutPolicy  bool // test (6): no policy, and the group owns its template
 	DesiredInstNum int
+	Empty          bool   // desired capacity 0, the empty-group path
+	Subnets        string // HCL for vpc_zone_identifier; empty means every default subnet
 }
 
 func (c testAccASGConfig) render() string {
@@ -59,6 +67,13 @@ func (c testAccASGConfig) render() string {
 	desired := c.DesiredInstNum
 	if desired == 0 {
 		desired = 2
+	}
+	if c.Empty {
+		desired = 0
+	}
+	subnets := "data.aws_subnets.default.ids"
+	if c.Subnets != "" {
+		subnets = c.Subnets
 	}
 	lifecycle := `lifecycle { ignore_changes = [launch_template, mixed_instances_policy] }`
 	if c.WithoutPolicy {
@@ -118,7 +133,7 @@ resource "awscc_autoscaling_auto_scaling_group" "asg" {
   min_size                = "0"
   max_size                = "4"
   desired_capacity        = "%[4]d"
-  vpc_zone_identifier     = data.aws_subnets.default.ids
+  vpc_zone_identifier     = %[8]s
   new_instances_protected_from_scale_in = %[5]t
   launch_template = {
     launch_template_id = awscc_ec2_launch_template.lt.launch_template_id
@@ -127,7 +142,7 @@ resource "awscc_autoscaling_auto_scaling_group" "asg" {
   %[6]s
 }
 %[7]s
-`, c.Name, image, c.InstanceType, desired, c.Protected, lifecycle, policy)
+`, c.Name, image, c.InstanceType, desired, c.Protected, lifecycle, policy, subnets)
 }
 
 const testAccRollingBody = `rolling_update = {
@@ -136,7 +151,7 @@ const testAccRollingBody = `rolling_update = {
     pause_time               = "PT30S"
   }`
 
-func testAccASGClient(t *testing.T) *autoscaling.Client {
+func testAccAWSConfig(t *testing.T) aws.Config {
 	t.Helper()
 	ctx := context.Background()
 	cfg, diags := providerModelToAWSBaseConfig(ctx, emptyProviderModel(), "acctest")
@@ -147,7 +162,76 @@ func testAccASGClient(t *testing.T) *autoscaling.Client {
 	if d.HasError() {
 		t.Fatalf("aws config: %v", d)
 	}
-	return autoscaling.NewFromConfig(awsCfg)
+	return awsCfg
+}
+
+func testAccASGClient(t *testing.T) *autoscaling.Client {
+	t.Helper()
+	return autoscaling.NewFromConfig(testAccAWSConfig(t))
+}
+
+// testAccCloudControlUpdateGroup updates the group through Cloud Control, as
+// awscc does. The group handler reads back SuspendedProcesses but refuses any
+// update carrying it, and awscc 1.111 cannot remove it, so the patch does.
+func testAccCloudControlUpdateGroup(t *testing.T, name string, ops []map[string]any) error {
+	ctx := context.Background()
+	client := cloudcontrol.NewFromConfig(testAccAWSConfig(t))
+	const typeName = "AWS::AutoScaling::AutoScalingGroup"
+	got, err := client.GetResource(ctx, &cloudcontrol.GetResourceInput{TypeName: aws.String(typeName), Identifier: aws.String(name)})
+	if err != nil {
+		return err
+	}
+	var model map[string]any
+	if err := json.Unmarshal([]byte(aws.ToString(got.ResourceDescription.Properties)), &model); err != nil {
+		return err
+	}
+	if _, ok := model["SuspendedProcesses"]; ok {
+		ops = append([]map[string]any{{"op": "remove", "path": "/SuspendedProcesses"}}, ops...)
+	}
+	// The handler also reads back both the template id and name, then refuses
+	// a template change carrying both ("must contain either launchTemplateId or
+	// LaunchTemplateName"), so a patch touching the template drops the name.
+	if lt, ok := model["LaunchTemplate"].(map[string]any); ok && lt["LaunchTemplateId"] != nil && lt["LaunchTemplateName"] != nil {
+		for _, op := range ops {
+			if p, _ := op["path"].(string); strings.HasPrefix(p, "/LaunchTemplate/") {
+				ops = append(ops, map[string]any{"op": "remove", "path": "/LaunchTemplate/LaunchTemplateName"})
+				break
+			}
+		}
+	}
+	patch, err := json.Marshal(ops)
+	if err != nil {
+		return err
+	}
+	t.Logf("Cloud Control UpdateResource %s patch %s", name, patch)
+	out, err := client.UpdateResource(ctx, &cloudcontrol.UpdateResourceInput{
+		TypeName: aws.String(typeName), Identifier: aws.String(name), PatchDocument: aws.String(string(patch)),
+	})
+	if err != nil {
+		return err
+	}
+	return cloudcontrol.NewResourceRequestSuccessWaiter(client).Wait(ctx,
+		&cloudcontrol.GetResourceRequestStatusInput{RequestToken: out.ProgressEvent.RequestToken}, 10*time.Minute)
+}
+
+// testAccDefaultSubnets returns the first n default subnets in sorted order,
+// matching slice(sort(data.aws_subnets.default.ids), 0, n) in the config.
+func testAccDefaultSubnets(t *testing.T, n int) ([]string, error) {
+	out, err := ec2.NewFromConfig(testAccAWSConfig(t)).DescribeSubnets(context.Background(), &ec2.DescribeSubnetsInput{
+		Filters: []ec2types.Filter{{Name: aws.String("default-for-az"), Values: []string{"true"}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, s := range out.Subnets {
+		ids = append(ids, aws.ToString(s.SubnetId))
+	}
+	sort.Strings(ids)
+	if len(ids) < n {
+		return nil, fmt.Errorf("only %d default subnets, need %d", len(ids), n)
+	}
+	return ids[:n], nil
 }
 
 // testAccCheckGroupTemplateVersion asserts the launch template version the
@@ -163,7 +247,10 @@ func testAccCheckGroupTemplateVersion(t *testing.T, name, want string) rtresourc
 		if len(out.AutoScalingGroups) != 1 || out.AutoScalingGroups[0].LaunchTemplate == nil {
 			return fmt.Errorf("group %s has no launch template", name)
 		}
-		if got := aws.ToString(out.AutoScalingGroups[0].LaunchTemplate.Version); got != want {
+		lt := out.AutoScalingGroups[0].LaunchTemplate
+		t.Logf("group %s saved launch template id=%s name=%s version=%q", name,
+			aws.ToString(lt.LaunchTemplateId), aws.ToString(lt.LaunchTemplateName), aws.ToString(lt.Version))
+		if got := aws.ToString(lt.Version); got != want {
 			return fmt.Errorf("group %s saved launch template version %s, want %s", name, got, want)
 		}
 		return nil
@@ -243,6 +330,8 @@ func TestAccAutoscalingUpdatePolicy_rollsOnTemplateChange(t *testing.T) {
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckNoResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_instance_refresh_id"),
 					testAccCheckRefreshCount(t, name, 0),
+					// awscc saves latest_version_number, a version number the rollback can return to.
+					testAccCheckGroupTemplateVersion(t, name, "1"),
 				),
 			},
 			{
@@ -412,8 +501,29 @@ func TestAccAutoscalingUpdatePolicy_cloudControlStartsNoRefresh(t *testing.T) {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		ExternalProviders:        testAccAutoscalingExternalProviders,
 		Steps: []rtresource.TestStep{
-			{Config: base.render()},
 			{
+				Config: base.render(),
+				Check:  testAccCheckGroupTemplateVersion(t, name, "1"),
+			},
+			{
+				// awscc keeps latest_version_number from state at plan and does not
+				// re-read it after the template update, so the group only sees the
+				// new version on the next refresh: this apply leaves it on 1.
+				Config:             changed.render(),
+				ExpectNonEmptyPlan: true,
+				Check:              testAccCheckGroupTemplateVersion(t, name, "1"),
+			},
+			{
+				// The switch awscc would plan next (LaunchTemplate/Version 1 -> 2),
+				// sent to Cloud Control directly (see testAccCloudControlUpdateGroup),
+				// after which the awscc config matches the group again.
+				PreConfig: func() {
+					if err := testAccCloudControlUpdateGroup(t, name, []map[string]any{
+						{"op": "replace", "path": "/LaunchTemplate/Version", "value": "2"},
+					}); err != nil {
+						t.Fatalf("Cloud Control update of group %s: %v", name, err)
+					}
+				},
 				Config: changed.render(),
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					testAccCheckGroupTemplateVersion(t, name, "2"),
@@ -422,6 +532,145 @@ func TestAccAutoscalingUpdatePolicy_cloudControlStartsNoRefresh(t *testing.T) {
 			},
 		},
 	})
+}
+
+// The empty-group path: with desired capacity 0 no refresh starts, and the
+// policy saves the new template on the group with UpdateAutoScalingGroup.
+func TestAccAutoscalingUpdatePolicy_emptyGroupSavesTemplate(t *testing.T) {
+	testAccAutoscalingPreCheck(t)
+	name := acctest.RandomWithPrefix("cfncompat-rfc009")
+	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: testAccRollingBody, Empty: true}
+	changed := base
+	changed.InstanceType = "t4g.micro"
+
+	rtresource.Test(t, rtresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders:        testAccAutoscalingExternalProviders,
+		Steps: []rtresource.TestStep{
+			{
+				Config: base.render(),
+				Check:  testAccCheckGroupTemplateVersion(t, name, "1"),
+			},
+			{
+				Config: changed.render(),
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status", "Skipped"),
+					rtresource.TestCheckNoResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_instance_refresh_id"),
+					testAccCheckGroupTemplateVersion(t, name, "2"),
+					testAccCheckRefreshCount(t, name, 0),
+				),
+			},
+			{Config: changed.render(), PlanOnly: true},
+		},
+	})
+}
+
+// A subnet-only trigger change must replace every instance (SkipMatching
+// false): skip matching sees an unchanged template and would replace nothing.
+// Adding a subnet keeps the old instances' subnets valid, so only the refresh replaces them.
+func TestAccAutoscalingUpdatePolicy_subnetChangeReplaces(t *testing.T) {
+	testAccAutoscalingPreCheck(t)
+	name := acctest.RandomWithPrefix("cfncompat-rfc009")
+	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: testAccRollingBody,
+		Subnets: "slice(sort(data.aws_subnets.default.ids), 0, 2)"}
+	changed := base
+	changed.Subnets = "slice(sort(data.aws_subnets.default.ids), 0, 3)"
+	var before []string
+
+	rtresource.Test(t, rtresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders:        testAccAutoscalingExternalProviders,
+		Steps: []rtresource.TestStep{
+			{
+				Config: base.render(),
+				Check:  testAccCaptureGroupInstances(t, name, &before),
+			},
+			{
+				// awscc cannot update the group's subnets (see
+				// testAccCloudControlUpdateGroup), so the same Cloud Control update
+				// is sent directly; the config then matches and only the trigger moves.
+				PreConfig: func() {
+					subnets, err := testAccDefaultSubnets(t, 3)
+					if err == nil {
+						err = testAccCloudControlUpdateGroup(t, name, []map[string]any{
+							{"op": "replace", "path": "/VPCZoneIdentifier", "value": subnets},
+						})
+					}
+					if err != nil {
+						t.Fatalf("changing the subnets of group %s: %v", name, err)
+					}
+				},
+				Config: changed.render(),
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status", "Successful"),
+					testAccCheckRefreshCount(t, name, 1),
+					testAccCheckGroupTemplateVersion(t, name, "1"),
+					testAccCheckReplacedByRefresh(t, name, &before),
+				),
+			},
+			{Config: changed.render(), PlanOnly: true},
+		},
+	})
+}
+
+func testAccCaptureGroupInstances(t *testing.T, name string, into *[]string) rtresource.TestCheckFunc {
+	return func(_ *rtterraform.State) error {
+		out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
+			AutoScalingGroupNames: []string{name},
+		})
+		if err != nil {
+			return err
+		}
+		*into = nil
+		for _, i := range out.AutoScalingGroups[0].Instances {
+			*into = append(*into, aws.ToString(i.InstanceId))
+		}
+		t.Logf("group %s instances before the change: %v", name, *into)
+		if len(*into) == 0 {
+			return fmt.Errorf("group %s has no instances", name)
+		}
+		return nil
+	}
+}
+
+// testAccCheckReplacedByRefresh asserts that none of the earlier instances is
+// left and that each one's termination was caused by an instance refresh.
+func testAccCheckReplacedByRefresh(t *testing.T, name string, before *[]string) rtresource.TestCheckFunc {
+	return func(_ *rtterraform.State) error {
+		client := testAccASGClient(t)
+		out, err := client.DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
+			AutoScalingGroupNames: []string{name},
+		})
+		if err != nil {
+			return err
+		}
+		current := map[string]bool{}
+		for _, i := range out.AutoScalingGroups[0].Instances {
+			current[aws.ToString(i.InstanceId)] = true
+		}
+		acts, err := client.DescribeScalingActivities(context.Background(), &autoscaling.DescribeScalingActivitiesInput{
+			AutoScalingGroupName: aws.String(name),
+		})
+		if err != nil {
+			return err
+		}
+		for _, id := range *before {
+			if current[id] {
+				return fmt.Errorf("group %s still has instance %s after the subnet change", name, id)
+			}
+			byRefresh := false
+			for _, a := range acts.Activities {
+				if strings.Contains(aws.ToString(a.Description), "Terminating EC2 instance: "+id) {
+					t.Logf("termination of %s: %s", id, aws.ToString(a.Cause))
+					byRefresh = byRefresh || strings.Contains(aws.ToString(a.Cause), "instance refresh")
+				}
+			}
+			if !byRefresh {
+				return fmt.Errorf("group %s: no termination of %s was caused by an instance refresh", name, id)
+			}
+		}
+		return nil
+	}
 }
 
 // No AWS: create and a policy-only change make no AWS call, so this runs in
