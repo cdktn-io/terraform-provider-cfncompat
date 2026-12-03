@@ -20,69 +20,92 @@ showed on real AWS, and where AWS behaved differently from the design.
 ## 2. Results
 
 Durations include create and destroy; Auto Scaling group deletion dominates. Terraform 1.17.0.
+"Asserted" lists what the test checks as it stands now; anything else is labelled "observed in
+logs, not asserted". Assertions marked *(new)* were added after the run and have not run on AWS yet.
 
-| Test | Result | Duration | What it showed |
-|---|---|---|---|
-| (1) `rollsOnTemplateChange` | pass | 21 min | One refresh (Min 50, Max omitted, `SkipMatching` true, `AutoRollback` true); group saved version 2 on success; next plan empty |
-| (2) `autoRollback` | pass | 8 min | Alarm breached during the refresh: `RollbackSuccessful`, apply error "failed and was rolled back", group still on version 1, change stays planned, reverting the config rolls nothing |
-| (3) `timeoutRollsBack` | pass | 12 min | 2-minute timeout, `RollbackInstanceRefresh`, `RollbackSuccessful` inside the 10-minute grace period, group on version 1 |
-| (4) `suspendProcesses` | pass | 6 min | CDK's list suspended without `InstanceRefresh`, HealthCheck included; refresh `Successful`; all five resumed |
-| (5) `scaleInProtected` | pass | 12 min | Every protected instance terminated "in response to an instance refresh"; version 2 saved |
-| (6) `cloudControlStartsNoRefresh` | pass | 6 min | Cloud Control template switch saved version 2 and started no refresh |
-| `unlaunchableTemplateRefused` | pass | 8 min | §3 item 4: refused at start, no refresh, processes resumed, version 1 kept |
-| `emptyGroupSavesTemplate` | pass | 4 min | Desired 0: `last_status = Skipped`, no refresh, `UpdateAutoScalingGroup` saved version 2 |
-| `subnetChangeReplaces` | pass | 12 min | Subnet-only trigger: `SkipMatching` false, both instances replaced by the refresh, version 1 kept |
+| Test | Result | Duration | Asserted | Observed in logs, not asserted |
+|---|---|---|---|---|
+| (1) `rollsOnTemplateChange` | pass | 21 min | No refresh on create; group on version 1; after the change `last_status = Successful`, exactly one refresh, group on version 2; next plan empty. *(new)* The refresh's preferences: `MinHealthyPercentage` 50, `MaxHealthyPercentage` absent, `SkipMatching` true, `AutoRollback` true, `InstanceWarmup` 30, `ScaleInProtectedInstances` `Refresh`, `StandbyInstances` `Ignore`; desired configuration is the test's template id at version 2 | |
+| (2) `autoRollback` | pass | 8 min | Apply fails with "failed and was rolled back" (only a `RollbackSuccessful` refresh produces it); change stays planned; after reverting the config the group is on version 1 and the newest refresh is still the `RollbackSuccessful` one, so nothing rolled. *(new)* The alarm breacher fails the test if the refresh ends before any breach was reported | That the alarm breach, not something else, failed the refresh (the status reason is not matched) |
+| (3) `timeoutRollsBack` | pass | 12 min | Apply fails with "timeout of 2m0s was reached ... so it was rolled back", which the provider reports only once the rollback reaches `RollbackSuccessful` inside its 10-minute grace period; change stays planned; group on version 1; newest refresh `RollbackSuccessful` | |
+| (4) `suspendProcesses` | pass | 6 min | `last_status = Successful`; no process suspended after the apply | Which processes were suspended during the refresh (CDK's list without `InstanceRefresh`, HealthCheck included): seen in the provider's debug log during the run |
+| (5) `scaleInProtected` | pass | 12 min | `last_status = Successful`; group on version 2; none of the starting instances is left, and each was terminated by an activity whose cause names an instance refresh. *(new)* Every starting instance has `ProtectedFromScaleIn` true | |
+| (6) `cloudControlStartsNoRefresh` | pass | 6 min | Group on version 1 after create and after the awscc template change (awscc does not re-read `latest_version_number`, plan not empty); after a hand-built Cloud Control `UpdateResource` patch setting version 2, the group is on version 2 and has no refresh | |
+| `unlaunchableTemplateRefused` | pass | 8 min | Apply fails with "does not match the architecture"; change stays planned. *(new)* After returning to the original config: no refresh, no process suspended, group on version 1 | |
+| `emptyGroupSavesTemplate` | pass | 4 min | Desired 0: `last_status = Skipped`, no `last_instance_refresh_id`, no refresh, group on version 2; next plan empty | |
+| `subnetChangeReplaces` | pass | 12 min | `last_status = Successful`, one refresh, group still on version 1, both starting instances replaced by the refresh; next plan empty. *(new)* The refresh has `SkipMatching` false | |
+
+In the run, `unlaunchableTemplateRefused` did not check suspended processes at all: the check sat on a
+`PlanOnly` step, where terraform-plugin-testing never runs `Check`. It now runs on the next apply step.
 
 OpenTofu 1.13.2, run as two batches of one `go test` each: tests (1), (2), (3), (4), (5), (6) and
 `emptyGroupSavesTemplate` pass (13, 10, 12, 7, 12, 6 and 5 min). `unlaunchableTemplateRefused` and
 `subnetChangeReplaces` ran on Terraform only, and the nine were never run as one batch.
 
+### Changed after the run, not yet re-run on AWS
+
+The results above predate these assertion changes, so they do not cover them:
+
+- (1) `rollsOnTemplateChange`: refresh preferences and desired configuration (about 21 min).
+- (2) `autoRollback`: the alarm breacher runs off the test goroutine safely and can now fail the
+  test (about 8 min).
+- (5) `scaleInProtected`: starting instances protected from scale in (about 12 min).
+- `unlaunchableTemplateRefused`: no refresh, no suspended process, version 1, moved to an apply
+  step so they run (about 8 min).
+- `subnetChangeReplaces`: `SkipMatching` false; only the error wording of the replacement check
+  changed besides (about 12 min).
+
 ## 3. AWS behaviour that differs from the design
 
-1. **The Cloud Control Auto Scaling group handler cannot update a group created through it.** Its
-   read model returns `SuspendedProcesses: []`, and its update handler refuses any model that carries
-   the property: `Setting SuspendedProcesses is currently not available` (`InvalidRequest`). Cloud
-   Control applies the patch to the read model, so every awscc update of any group property fails;
-   awscc 1.111.0 does not model `SuspendedProcesses` and cannot send the `remove` that works around
-   it. Reproduced with the AWS CLI on an empty group: a `MaxSize` patch fails, the same patch with
-   `{"op":"remove","path":"/SuspendedProcesses"}` succeeds.
-2. **A template change through that handler also needs the template name dropped.** The read model
-   carries both `LaunchTemplateId` and `LaunchTemplateName`, and a patch changing
-   `/LaunchTemplate/Version` fails with `Valid requests must contain either launchTemplateId or
-   LaunchTemplateName`. Removing `/LaunchTemplate/LaunchTemplateName` in the same patch works.
-   Likewise a `/VPCZoneIdentifier` patch fails with `The availability zones of the specified subnets
-   and the Auto Scaling group do not match` unless it also removes the read-back
-   `/AvailabilityZones` and `/AvailabilityZoneIds`. Tests (6) and `subnetChangeReplaces` send these
-   patches through Cloud Control directly (`testAccCloudControlUpdateGroup`), because awscc cannot.
-   Until AWS fixes the handler, a bridge that changes a group's subnets or sizes through awscc fails
-   at apply; this resource is not involved, but it never sees such a change either.
+1. **The Cloud Control Auto Scaling group handler refused one update carrying `SuspendedProcesses`.**
+   Observed once, on 2026-12-03, with the AWS CLI calling Cloud Control `UpdateResource` on one empty
+   group: a `MaxSize` patch failed with `Setting SuspendedProcesses is currently not available`
+   (`InvalidRequest`), and the same patch with `{"op":"remove","path":"/SuspendedProcesses"}`
+   succeeded. The handler's read model returned `SuspendedProcesses: []`. The output was not captured,
+   no committed test runs an awscc group update, the behaviour has not been reproduced through awscc
+   (1.111.0 does not model `SuspendedProcesses`), and it has not been reported to AWS. If it holds,
+   awscc updates of a group would fail at apply; treat that as a precaution pending reproduction.
+2. **Template and subnet patches through that handler needed read-back fields dropped.** While the
+   tests were developed, a hand-built patch changing `/LaunchTemplate/Version` failed with `Valid
+   requests must contain either launchTemplateId or LaunchTemplateName` (the read model carries both)
+   until it also removed `/LaunchTemplate/LaunchTemplateName`, and a `/VPCZoneIdentifier` patch failed
+   with `The availability zones of the specified subnets and the Auto Scaling group do not match`
+   until it also removed the read-back `/AvailabilityZones` and `/AvailabilityZoneIds`. Observed, not
+   asserted: tests (6) and `subnetChangeReplaces` always send the workaround patch
+   (`testAccCloudControlUpdateGroup`) and never the plain one, and neither goes through awscc. This
+   resource is not involved either way.
 3. **awscc does not re-read `latest_version_number` after a template update.** The plan keeps the old
    number (`UseStateForUnknown`) and the apply does not refresh it, so a group that references it
-   (mode A) receives the new version one apply later, and the post-apply plan is not empty. Mode B is
-   unaffected: the policy resolves `$Latest` with `DescribeLaunchTemplateVersions` at apply.
+   (mode A) receives the new version one apply later, and the post-apply plan is not empty (asserted
+   by test (6)). Mode B is unaffected: the policy resolves `$Latest` with
+   `DescribeLaunchTemplateVersions` at apply.
 4. **`StartInstanceRefresh` validates the desired configuration.** A template whose AMI architecture
    does not match the instance type is refused with a `ValidationError` before anything is replaced,
-   so no rollback is involved: the apply fails, the suspended processes are resumed, and the change
-   stays planned.
+   so no rollback is involved: the apply fails and the change stays planned (asserted by
+   `unlaunchableTemplateRefused`). That no refresh exists and the suspended processes are resumed
+   afterwards is asserted since, but not yet re-run on AWS.
 5. **A launch failure fails the refresh only after an hour.** With `AutoRollback`, "the instance
    refresh attempts to complete all replacements for one hour before it fails and rolls back"
    [cited, instance-refresh-rollback]. Test (2) therefore fails the refresh with a CloudWatch alarm,
-   which Auto Scaling acts on within about a minute. `StartInstanceRefresh` also refuses an alarm in
-   `INSUFFICIENT_DATA`, so a new alarm must have evaluated once before the roll.
+   which Auto Scaling acted on within about a minute in the run. `StartInstanceRefresh` also refuses
+   an alarm in `INSUFFICIENT_DATA`, so a new alarm must have evaluated once before the roll.
 6. EC2 refuses `ami-00000000000000000` as malformed when a launch template version is saved, so a
-   "broken AMI" fixture must be a real image.
+   "broken AMI" fixture must be a real image (observed while writing the tests, not asserted).
 7. Deleting a group whose instances are protected from scale-in through Cloud Control waits on
-   instances that never terminate; test (5) lifts the protection before destroy.
+   instances that never terminate; test (5) lifts the protection before destroy (observed while
+   writing the tests, not asserted).
 
 ## 4. Open questions answered
 
-- **Does a Cloud Control group update start a refresh?** No. Test (6) switched the template from
-  version 1 to 2 through `UpdateResource`; `DescribeInstanceRefreshes` listed none afterwards, so
-  mode A cannot roll twice.
+- **Does a Cloud Control group update start a refresh?** No, for the Cloud Control handler. Test (6)
+  switched the template from version 1 to 2 with a hand-built `UpdateResource` patch;
+  `DescribeInstanceRefreshes` listed none afterwards. awscc's own update path was not exercised, so
+  this answers the question for the handler, not for awscc.
 - **What version does `DescribeAutoScalingGroups` report on a group awscc created?** The number awscc
-  sent, as a string (`"1"`), with both `LaunchTemplateId` and `LaunchTemplateName` filled in. A
-  numbered version is what `AutoRollback` needs, so `checkGroupRollbackable` accepts it.
+  sent, as a string (`"1"`; asserted), with both `LaunchTemplateId` and `LaunchTemplateName` filled in
+  (observed in the test log, not asserted). A numbered version is what `AutoRollback` needs, so
+  `checkGroupRollbackable` accepts it.
 - **Empty group:** with desired capacity 0, `UpdateAutoScalingGroup` saves the pinned version and
   no refresh is started.
 - **Subnet-only change:** `SkipMatching = false` replaces every instance; the group keeps its
-  template version.
+  template version (the `SkipMatching` check is new and not yet re-run on AWS).

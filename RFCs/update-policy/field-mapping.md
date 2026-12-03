@@ -135,9 +135,10 @@ Cross-field checks that involve a value still unknown at plan time wait for appl
   update [verified on AWS]: a group that references it directly gets the new version one apply later.
   In mode B the group ignores its template, so this does not apply to it.
 - **The Cloud Control group handler starts no refresh** when its update switches the template
-  [verified on AWS, test (6)], so mode A cannot roll twice. The same handler currently rejects every
-  update of a group it reads `SuspendedProcesses` back for, and template or subnet changes carrying
-  the read-back template name or zones; see [`live-test-results.md`](live-test-results.md) §3.
+  [verified on AWS, test (6), through a hand-built patch rather than awscc], so mode A cannot roll
+  twice. One manual update on 2026-12-03 also failed on the `SuspendedProcesses` it reads back, and
+  template or subnet patches needed read-back fields removed; not yet reproduced through awscc, see
+  [`live-test-results.md`](live-test-results.md) §3.
 - **`SkipMatching = false` on a subnet-only change** replaces every instance, each termination caused
   by the refresh [verified on AWS].
 - **Partial rollback:** properties outside `DesiredConfiguration` are not reverted.

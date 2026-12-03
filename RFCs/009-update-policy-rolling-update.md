@@ -2,7 +2,7 @@
 
 |  |  |
 |---|---|
-| **Status:** | Implemented (v1). Verified on AWS 2026-12-03 (us-east-1, Terraform 1.17.0, awscc 1.111.0): all nine real-AWS acceptance tests pass, seven of them also on OpenTofu 1.13.2 ([results](update-policy/live-test-results.md)) |
+| **Status:** | Implemented (v1). Verified on AWS 2026-12-03 (us-east-1, Terraform 1.17.0, awscc 1.111.0): all nine real-AWS acceptance tests pass, seven of them also on OpenTofu 1.13.2; assertions added to five tests since then await a re-run ([results](update-policy/live-test-results.md)) |
 | **Companion:** | `005-custom-resource-polyfill.md` (lenient Configure, narrow AWS interfaces, Read no-op), `006-pseudo-parameter-polyfill.md`, `007-dynamic-reference-polyfill.md` (endpoint-override precedent) |
 | **Details:** | [`update-policy/field-mapping.md`](update-policy/field-mapping.md): translation maths, defaults, validators, edge cases; [`update-policy/live-test-results.md`](update-policy/live-test-results.md): what AWS did |
 | **Depends on (later):** | RFC 008, the cfn-signal design, for every signal-dependent field (§7) |
@@ -185,15 +185,19 @@ permissions `ec2:RunInstances`, `ec2:CreateTags` and `iam:PassRole` for an insta
 - **Acceptance, real AWS** (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1`, launches t4g instances): (1) a
   template change rolls once; (2) an alarm-failed refresh is undone by `AutoRollback`; (3) timeout
   rollback, standing in for Ctrl-C; (4) CDK's default `SuspendProcesses` does not stall the refresh;
-  (5) protected instances are replaced; (6) a Cloud Control template switch starts no refresh; plus a
-  refused template, the empty group and a subnet-only change. All pass (see the results file).
+  (5) protected instances are replaced; (6) a hand-built Cloud Control template switch starts no
+  refresh; plus a refused template, the empty group and a subnet-only change. All pass (see the
+  results file, which lists the assertions added since that run).
 
 ## 11. Open items
 
-- (6) is answered: a Cloud Control group update that switches the template starts no refresh, so
-  mode A cannot roll twice. But that handler currently fails every update of a group (it rejects the
-  `SuspendedProcesses` it reads back), so awscc cannot change any group property today; mode B's
-  `ignore_changes` keeps the template out of those updates, other properties are still affected.
+- (6) is answered for the Cloud Control handler, through a hand-built `UpdateResource` patch: a
+  group update that switches the template starts no refresh, so mode A cannot roll twice there.
+  awscc's own update path was not exercised.
+- One manual Cloud Control `UpdateResource` on one group (2026-12-03) failed on the
+  `SuspendedProcesses` the handler reads back and succeeded once the patch removed it. Not yet
+  reproduced through awscc, not yet reported to AWS; if it holds, awscc group updates would fail
+  (results file §3.1).
 - Remaining [reading] items: CloudFormation's own behaviour where marked, and fidelity of batch sizes.
 - A rollback reverts only the parts carried in `DesiredConfiguration`. Other properties the group
   resource changed in the same apply (subnets, sizes) stay changed, unlike a CloudFormation rollback.
