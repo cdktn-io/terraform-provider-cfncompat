@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -179,9 +180,9 @@ func testAccASGClient(t *testing.T) *autoscaling.Client {
 	return autoscaling.NewFromConfig(testAccAWSConfig(t))
 }
 
-// testAccCloudControlUpdateGroup updates the group through Cloud Control, as
-// awscc does. The group handler reads back SuspendedProcesses but refuses any
-// update carrying it, and awscc 1.111 cannot remove it, so the patch does.
+// testAccCloudControlUpdateGroup sends a hand-built Cloud Control UpdateResource
+// patch, not awscc's. It removes the read-back SuspendedProcesses, which one manual
+// UpdateResource on 2026-12-03 needed; that is not reproduced through awscc.
 func testAccCloudControlUpdateGroup(t *testing.T, name string, ops []map[string]any) error {
 	ctx := context.Background()
 	client := cloudcontrol.NewFromConfig(testAccAWSConfig(t))
@@ -363,6 +364,7 @@ func TestAccAutoscalingUpdatePolicy_rollsOnTemplateChange(t *testing.T) {
 					testAccCheckGroupTemplateVersion(t, name, "2"),
 					// Test (6) in mode B: the only refresh is ours.
 					testAccCheckRefreshCount(t, name, 1),
+					testAccCheckRollingRefreshSent(t, name, "2"),
 				),
 			},
 			{
@@ -371,6 +373,58 @@ func TestAccAutoscalingUpdatePolicy_rollsOnTemplateChange(t *testing.T) {
 			},
 		},
 	})
+}
+
+// testAccCheckRollingRefreshSent asserts what test (1)'s newest refresh carried.
+// field-mapping.md section 2 with testAccRollingBody on D=2, B=1, M=1, PT30S:
+// Min floor(100*max(1,1)/2) = 50; M <= D-B so Max omitted; warmup 30.
+func testAccCheckRollingRefreshSent(t *testing.T, name, version string) rtresource.TestCheckFunc {
+	return func(s *rtterraform.State) error {
+		lt, ok := s.RootModule().Resources["awscc_ec2_launch_template.lt"]
+		if !ok {
+			return fmt.Errorf("awscc_ec2_launch_template.lt not in state")
+		}
+		ltID := lt.Primary.Attributes["launch_template_id"]
+		out, err := testAccASGClient(t).DescribeInstanceRefreshes(context.Background(), &autoscaling.DescribeInstanceRefreshesInput{
+			AutoScalingGroupName: aws.String(name),
+		})
+		if err != nil {
+			return err
+		}
+		if len(out.InstanceRefreshes) == 0 {
+			return fmt.Errorf("group %s has no instance refresh", name)
+		}
+		r := out.InstanceRefreshes[0]
+		p := r.Preferences
+		if p == nil {
+			return fmt.Errorf("refresh %s has no preferences", aws.ToString(r.InstanceRefreshId))
+		}
+		var errs []string
+		check := func(field string, got, want any) {
+			if got != want {
+				errs = append(errs, fmt.Sprintf("%s = %v, want %v", field, got, want))
+			}
+		}
+		check("MinHealthyPercentage", aws.ToInt32(p.MinHealthyPercentage), int32(50))
+		check("MaxHealthyPercentage set", p.MaxHealthyPercentage != nil, false)
+		check("SkipMatching", aws.ToBool(p.SkipMatching), true)
+		check("AutoRollback", aws.ToBool(p.AutoRollback), true)
+		check("InstanceWarmup", aws.ToInt32(p.InstanceWarmup), int32(30))
+		check("ScaleInProtectedInstances", p.ScaleInProtectedInstances, astypes.ScaleInProtectedInstancesRefresh)
+		check("StandbyInstances", p.StandbyInstances, astypes.StandbyInstancesIgnore)
+		d := r.DesiredConfiguration
+		if d == nil || d.LaunchTemplate == nil {
+			errs = append(errs, "DesiredConfiguration has no launch template")
+		} else {
+			check("DesiredConfiguration.LaunchTemplate.LaunchTemplateId", aws.ToString(d.LaunchTemplate.LaunchTemplateId), ltID)
+			check("DesiredConfiguration.LaunchTemplate.Version", aws.ToString(d.LaunchTemplate.Version), version)
+			check("DesiredConfiguration.MixedInstancesPolicy set", d.MixedInstancesPolicy != nil, false)
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("group %s refresh %s: %s", name, aws.ToString(r.InstanceRefreshId), strings.Join(errs, "; "))
+		}
+		return nil
+	}
 }
 
 // Terraform wraps diagnostics at 78 columns, so the expected messages match
@@ -414,7 +468,7 @@ resource "aws_cloudwatch_metric_alarm" "rollback" {
 			{
 				PreConfig: func() {
 					testAccWaitAlarmOK(t, name)
-					go testAccBreachAlarmDuringRefresh(t, name)
+					testAccStartAlarmBreacher(t, name)
 				},
 				Config:      changed.render(),
 				ExpectError: regexp.MustCompile(`failed\s+and\s+was\s+rolled\s+back`),
@@ -471,31 +525,57 @@ func testAccPutAlarmMetric(ctx context.Context, cw *cloudwatch.Client, name stri
 	return err
 }
 
-// testAccBreachAlarmDuringRefresh waits for a refresh to run on the group (the
-// alarm must be OK when it starts), then breaches the alarm's metric until the
-// refresh ends or 20 minutes pass.
-func testAccBreachAlarmDuringRefresh(t *testing.T, name string) {
-	ctx := context.Background()
+// testAccStartAlarmBreacher runs testAccBreachAlarmDuringRefresh in the
+// background. Its clients are built here, on the test goroutine; cleanup
+// cancels it, waits for it to exit and reports its error.
+func testAccStartAlarmBreacher(t *testing.T, name string) {
 	asg := testAccASGClient(t)
 	cw := cloudwatch.NewFromConfig(testAccAWSConfig(t))
-	started := false
-	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); time.Sleep(15 * time.Second) {
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- testAccBreachAlarmDuringRefresh(ctx, asg, cw, name) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-result; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("breaching alarm %s: %v", name, err)
+		}
+	})
+}
+
+// testAccBreachAlarmDuringRefresh waits for a refresh to run on the group (the
+// alarm must be OK when it starts), then breaches the alarm's metric until the
+// refresh ends, ctx is cancelled or 20 minutes pass. It must not touch t.
+func testAccBreachAlarmDuringRefresh(ctx context.Context, asg *autoscaling.Client, cw *cloudwatch.Client, name string) error {
+	started, breached := false, false
+	var lastErr error
+	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); {
 		out, err := asg.DescribeInstanceRefreshes(ctx, &autoscaling.DescribeInstanceRefreshesInput{AutoScalingGroupName: aws.String(name)})
-		if err != nil || len(out.InstanceRefreshes) == 0 {
-			continue
+		if err != nil {
+			lastErr = err
+		} else if len(out.InstanceRefreshes) > 0 {
+			running := !asgRefreshTerminal(out.InstanceRefreshes[0].Status)
+			if started && !running {
+				if !breached {
+					return fmt.Errorf("the refresh ended before any breach was reported: %v", lastErr)
+				}
+				return nil
+			}
+			if running {
+				started = true
+				if err := testAccPutAlarmMetric(ctx, cw, name, 1); err != nil {
+					lastErr = err
+				} else {
+					breached = true
+				}
+			}
 		}
-		running := !asgRefreshTerminal(out.InstanceRefreshes[0].Status)
-		if started && !running {
-			return
-		}
-		if !running {
-			continue
-		}
-		started = true
-		if err := testAccPutAlarmMetric(ctx, cw, name, 1); err != nil {
-			t.Logf("PutMetricData: %v", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Second):
 		}
 	}
+	return fmt.Errorf("no refresh ran to an end within 20 minutes (started %t): %v", started, lastErr)
 }
 
 // StartInstanceRefresh validates the desired configuration up front: an AMI that
@@ -525,16 +605,14 @@ func TestAccAutoscalingUpdatePolicy_unlaunchableTemplateRefused(t *testing.T) {
 				Config:             broken.render(),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
-				Check: rtresource.ComposeAggregateTestCheckFunc(
-					testAccCheckRefreshCount(t, name, 0),
-					testAccCheckNoSuspendedProcesses(t, name),
-					testAccCheckGroupTemplateVersion(t, name, "1"),
-				),
 			},
 			{
+				// The framework skips Check on PlanOnly steps, so the state left by the
+				// refused apply is asserted here; returning to base rolls nothing.
 				Config: base.render(),
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					testAccCheckRefreshCount(t, name, 0),
+					testAccCheckNoSuspendedProcesses(t, name),
 					testAccCheckGroupTemplateVersion(t, name, "1"),
 				),
 			},
@@ -628,14 +706,17 @@ func TestAccAutoscalingUpdatePolicy_scaleInProtected(t *testing.T) {
 		Steps: []rtresource.TestStep{
 			{
 				Config: base.render(),
-				Check:  testAccCaptureGroupInstances(t, name, &before),
+				Check: rtresource.ComposeTestCheckFunc(
+					testAccCaptureGroupInstances(t, name, &before),
+					testAccCheckInstancesProtected(t, name),
+				),
 			},
 			{
 				Config: changed.render(),
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status", "Successful"),
 					testAccCheckGroupTemplateVersion(t, name, "2"),
-					testAccCheckReplacedByRefresh(t, name, &before),
+					testAccCheckReplacedByRefresh(t, name, "template change", &before),
 				),
 			},
 			{
@@ -646,6 +727,28 @@ func TestAccAutoscalingUpdatePolicy_scaleInProtected(t *testing.T) {
 			},
 		},
 	})
+}
+
+// testAccCheckInstancesProtected asserts every instance in the group is
+// protected from scale in, so the refresh has protection to override.
+func testAccCheckInstancesProtected(t *testing.T, name string) rtresource.TestCheckFunc {
+	return func(_ *rtterraform.State) error {
+		out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
+			AutoScalingGroupNames: []string{name},
+		})
+		if err != nil {
+			return err
+		}
+		if len(out.AutoScalingGroups) != 1 || len(out.AutoScalingGroups[0].Instances) == 0 {
+			return fmt.Errorf("group %s has no instances", name)
+		}
+		for _, i := range out.AutoScalingGroups[0].Instances {
+			if !aws.ToBool(i.ProtectedFromScaleIn) {
+				return fmt.Errorf("group %s: instance %s is not protected from scale in", name, aws.ToString(i.InstanceId))
+			}
+		}
+		return nil
+	}
 }
 
 func testAccUnprotectInstances(t *testing.T, name string) {
@@ -669,8 +772,9 @@ func testAccUnprotectInstances(t *testing.T, name string) {
 	}
 }
 
-// Test (6): an awscc (Cloud Control) group update that switches the template
-// starts no instance refresh by itself, so mode A cannot double-roll.
+// Test (6): a Cloud Control group update that switches the template starts no
+// instance refresh by itself. The update is a hand-built patch, so this covers
+// the Cloud Control handler, not awscc's update path.
 func TestAccAutoscalingUpdatePolicy_cloudControlStartsNoRefresh(t *testing.T) {
 	testAccAutoscalingPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc009")
@@ -767,9 +871,9 @@ func TestAccAutoscalingUpdatePolicy_subnetChangeReplaces(t *testing.T) {
 				Check:  testAccCaptureGroupInstances(t, name, &before),
 			},
 			{
-				// awscc cannot update the group's subnets (see
-				// testAccCloudControlUpdateGroup), so the same Cloud Control update
-				// is sent directly; the config then matches and only the trigger moves.
+				// The subnet change goes to Cloud Control as a hand-built patch (see
+				// testAccCloudControlUpdateGroup), not through awscc; the config then
+				// matches and only the trigger moves.
 				PreConfig: func() {
 					subnets, err := testAccDefaultSubnets(t, 3)
 					if err == nil {
@@ -786,7 +890,7 @@ func TestAccAutoscalingUpdatePolicy_subnetChangeReplaces(t *testing.T) {
 					rtresource.TestCheckResourceAttr("cfncompat_autoscaling_update_policy.asg", "last_status", "Successful"),
 					testAccCheckRefreshCount(t, name, 1),
 					testAccCheckGroupTemplateVersion(t, name, "1"),
-					testAccCheckReplacedByRefresh(t, name, &before),
+					testAccCheckReplacedByRefresh(t, name, "subnet change", &before),
 				),
 			},
 			{Config: changed.render(), PlanOnly: true},
@@ -822,7 +926,8 @@ func testAccCaptureGroupInstances(t *testing.T, name string, into *[]string) rtr
 
 // testAccCheckReplacedByRefresh asserts that none of the earlier instances is
 // left and that each one's termination was caused by an instance refresh.
-func testAccCheckReplacedByRefresh(t *testing.T, name string, before *[]string) rtresource.TestCheckFunc {
+// change names what the caller changed, for the error message.
+func testAccCheckReplacedByRefresh(t *testing.T, name, change string, before *[]string) rtresource.TestCheckFunc {
 	return func(_ *rtterraform.State) error {
 		client := testAccASGClient(t)
 		out, err := client.DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
@@ -843,7 +948,7 @@ func testAccCheckReplacedByRefresh(t *testing.T, name string, before *[]string) 
 		}
 		for _, id := range *before {
 			if current[id] {
-				return fmt.Errorf("group %s still has instance %s after the subnet change", name, id)
+				return fmt.Errorf("group %s still has instance %s after the %s", name, id, change)
 			}
 			byRefresh := false
 			for _, a := range acts.Activities {
