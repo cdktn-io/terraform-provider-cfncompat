@@ -406,11 +406,17 @@ func TestRollResumeAlwaysRuns(t *testing.T) {
 		f := newFakeASG(2)
 		f.statuses = []astypes.InstanceRefreshStatus{"Successful"}
 		f.group.SuspendedProcesses = []astypes.SuspendedProcess{{ProcessName: aws.String("HealthCheck")}}
-		if _, err := testEngine(f, nil).Roll(context.Background(), modeBRolling()); err != nil {
+		res, err := testEngine(f, nil).Roll(context.Background(), modeBRolling())
+		if err != nil {
 			t.Fatal(err)
 		}
 		if f.did("SuspendProcesses") || f.did("ResumeProcesses") {
 			t.Errorf("an operator-suspended process was touched: %v", f.calls)
+		}
+		// It may also be a leftover from a killed apply, so the user is told.
+		if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "[HealthCheck]") ||
+			!strings.Contains(res.Warnings[0], "resume-processes") {
+			t.Errorf("warnings = %q", res.Warnings)
 		}
 	})
 	t.Run("suspend fails: no refresh", func(t *testing.T) {

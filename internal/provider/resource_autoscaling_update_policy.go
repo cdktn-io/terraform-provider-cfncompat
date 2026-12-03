@@ -441,6 +441,9 @@ func (r *AutoscalingUpdatePolicyResource) Update(ctx context.Context, req resour
 		"group": rollReq.GroupName, "changed": changed,
 	})
 	result, err := r.engine.Roll(ctx, rollReq)
+	for _, w := range result.Warnings {
+		resp.Diagnostics.AddWarning("Auto Scaling Processes Left Suspended", w)
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Auto Scaling Group Roll Failed", err.Error())
 		return

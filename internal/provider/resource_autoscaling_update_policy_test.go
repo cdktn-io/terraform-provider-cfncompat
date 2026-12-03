@@ -373,6 +373,27 @@ func TestAutoscalingUpdatePolicyUpdateSubnetChangeReplacesMatching(t *testing.T)
 	}
 }
 
+func TestAutoscalingUpdatePolicyUpdateWarnsAboutSuspendedProcesses(t *testing.T) {
+	t.Parallel()
+	s := asgPolicySchema(t)
+	f := newFakeASG(2)
+	f.statuses = []astypes.InstanceRefreshStatus{"Failed"}
+	f.group.SuspendedProcesses = []astypes.SuspendedProcess{{ProcessName: aws.String("HealthCheck")}}
+	r := &AutoscalingUpdatePolicyResource{engine: testEngine(f, nil)}
+	prior := asgBaseModel(t, s)
+	planned := asgBaseModel(t, s)
+	planned.Triggers = asgTriggers(t, map[string]string{"launch_template": "h2", "vpc_zone_identifier": "subnet-a"})
+	planned.LastInstanceRefreshID, planned.LastStatus, planned.LastStatusReason = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+
+	resp, _ := runUpdate(t, r, s, prior, planned)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("want the failed refresh reported")
+	}
+	if w := resp.Diagnostics.Warnings(); len(w) != 1 || !strings.Contains(w[0].Detail(), "HealthCheck") {
+		t.Errorf("warnings = %v, want the left-suspended process named even when the roll fails", w)
+	}
+}
+
 func TestAutoscalingUpdatePolicyUpdateKeepsPriorStateOnError(t *testing.T) {
 	t.Parallel()
 	s := asgPolicySchema(t)

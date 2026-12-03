@@ -106,6 +106,8 @@ type rollResult struct {
 	RefreshID    string
 	Status       string
 	StatusReason string
+	// Warnings are surfaced as warning diagnostics, on success and failure.
+	Warnings []string
 }
 
 func asgRefreshTerminal(s astypes.InstanceRefreshStatus) bool {
@@ -150,6 +152,13 @@ func (e *asgRefreshEngine) Roll(ctx context.Context, req rollRequest) (result ro
 			already = append(already, aws.ToString(p.ProcessName))
 		}
 		suspend = processesToSuspend(req.RollingUpdate.SuspendProcesses, already)
+		if left := processesLeftSuspended(req.RollingUpdate.SuspendProcesses, already); len(left) > 0 {
+			warning := fmt.Sprintf("processes %v listed in suspend_processes were already suspended on Auto Scaling group "+
+				"%q, so this roll leaves them suspended afterwards. If an earlier apply was killed before it could resume "+
+				"them, resume them yourself (aws autoscaling resume-processes)", left, req.GroupName)
+			tflog.Warn(ctx, warning)
+			defer func() { result.Warnings = append(result.Warnings, warning) }()
+		}
 	} else {
 		spec := *req.InstanceRefresh
 		prefs = instanceRefreshPreferences(spec, group.InstanceMaintenancePolicy)

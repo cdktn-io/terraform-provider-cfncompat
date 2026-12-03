@@ -133,6 +133,24 @@ func processesToSuspend(requested, alreadySuspended []string) []string {
 	return out
 }
 
+// processesLeftSuspended lists the requested processes that are already
+// suspended: the roll neither suspends nor resumes them, so they stay
+// suspended, which may be a leftover from an apply that was killed.
+func processesLeftSuspended(requested, alreadySuspended []string) []string {
+	suspended := make(map[string]bool, len(alreadySuspended))
+	for _, p := range alreadySuspended {
+		suspended[p] = true
+	}
+	var out []string
+	for _, p := range requested {
+		if suspended[p] && !asgNeverSuspendDuringRefresh[p] {
+			suspended[p] = false
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // instanceRefreshSpec is a validated, apply-time AutoScalingInstanceRefresh.
 // Nil pointers and empty strings mean "not set in the configuration".
 type instanceRefreshSpec struct {

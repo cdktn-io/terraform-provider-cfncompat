@@ -135,6 +135,18 @@ func TestTranslateRollingUpdateMaintenancePolicy(t *testing.T) {
 	}
 }
 
+func TestProcessesLeftSuspended(t *testing.T) {
+	t.Parallel()
+	got := processesLeftSuspended([]string{"HealthCheck", "InstanceRefresh", "AZRebalance", "HealthCheck"},
+		[]string{"HealthCheck", "InstanceRefresh", "Launch"})
+	if !reflect.DeepEqual(got, []string{"HealthCheck"}) {
+		t.Errorf("got %v, want [HealthCheck] (InstanceRefresh is stripped anyway, duplicates once)", got)
+	}
+	if got := processesLeftSuspended([]string{"HealthCheck"}, nil); got != nil {
+		t.Errorf("got %v, want none", got)
+	}
+}
+
 func TestSkipMatchingSeesTriggers(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
