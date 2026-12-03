@@ -71,10 +71,10 @@ type asgRefreshEngine struct {
 
 func newASGRefreshEngine(asg asgRefreshAPI, ec2Client launchTemplateVersionsAPI) *asgRefreshEngine {
 	return &asgRefreshEngine{
-		asg:           asg,
-		ec2:           ec2Client,
-		pollMin:       asgDefaultPollMin,
-		pollMax:       asgDefaultPollMax,
+		asg:             asg,
+		ec2:             ec2Client,
+		pollMin:         asgDefaultPollMin,
+		pollMax:         asgDefaultPollMax,
 		rollbackGrace:   asgDefaultRollbackGrace,
 		cleanupWait:     asgDefaultCleanupWait,
 		pollErrorBudget: asgDefaultPollErrorBudget,
