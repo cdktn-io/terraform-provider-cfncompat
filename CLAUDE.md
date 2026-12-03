@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - CloudFormation **deployment-model capabilities** (`CustomResource` with pre-signed S3 URLs and Lambda-backed lifecycle polling; the `AutoScalingRollingUpdate`/`AutoScalingInstanceRefresh` update policies as EC2 Auto Scaling instance refreshes) → exposed as **resources** (`cfncompat_custom_resource`, `cfncompat_autoscaling_update_policy`).
 - CloudFormation **environment values** (`AWS::*` pseudo parameters, `Fn::GetAZs`) and **deploy-time reads** (`AWS::SSM::Parameter::Value<...>`, the three `{{resolve:...}}` dynamic references) → exposed as **data sources** (`cfncompat_pseudo_parameters`, `cfncompat_availability_zones`, `cfncompat_ssm_parameter_value`, `cfncompat_ssm_parameter_list_value`, `cfncompat_ssm_secure_parameter_value`, `cfncompat_secretsmanager_secret_value`), since they need AWS API access and so cannot be provider-defined functions.
 
-Status: early development, but every RFC'd surface is implemented. `internal/provider/provider.go` registers two resources (`cfncompat_custom_resource`, and `cfncompat_autoscaling_update_policy`, implemented but not yet verified on AWS), six data sources (`cfncompat_pseudo_parameters`, `cfncompat_availability_zones`, and the four dynamic-reference ones), and 19 `provider::cfncompat::*` functions — the 17 intrinsics plus `parse_dynamic_reference`/`is_dynamic_reference`. `EphemeralResources()` and `Actions()` still return `nil`, and nothing is stubbed out or half-wired.
+Status: early development, but every RFC'd surface is implemented. `internal/provider/provider.go` registers two resources (`cfncompat_custom_resource`, and `cfncompat_autoscaling_update_policy`, verified on AWS), six data sources (`cfncompat_pseudo_parameters`, `cfncompat_availability_zones`, and the four dynamic-reference ones), and 19 `provider::cfncompat::*` functions — the 17 intrinsics plus `parse_dynamic_reference`/`is_dynamic_reference`. `EphemeralResources()` and `Actions()` still return `nil`, and nothing is stubbed out or half-wired.
 
 Repo lives at `github.com/cdktn-io/terraform-provider-cfncompat`. The public Terraform Registry namespace for a provider always matches the GitHub account/org that owns the repo (there's no way to decouple them), so this publishes as `registry.terraform.io/cdktn-io/cfncompat` — the `cdktn` HCP Terraform organization manages that `cdktn-io` public namespace, but does not rename it.
 
@@ -40,7 +40,8 @@ Acceptance tests that call **real AWS** are opt-in on top of `TF_ACC`, so that C
 
 ```shell
 CFNCOMPAT_TEST_AWS=1                # read-only data sources: pseudo_parameters, availability_zones, ssm_parameter_value/_list_value (STS/EC2/SSM);
-                                    # also TestAccAutoscalingUpdatePolicy_*, which LAUNCH t4g.nano instances (needs -timeout 3h)
+                                    # also TestAccAutoscalingUpdatePolicy_*, which LAUNCH t4g instances and one CloudWatch alarm (needs -timeout 3h)
+TF_ACC_TERRAFORM_PATH=$(which tofu) TF_ACC_PROVIDER_HOST=registry.opentofu.org  # run the acceptance tests on OpenTofu
 CFNCOMPAT_TEST_SSM_SECURE_NAME=...  # TestAccSsmSecureParameterValueDataSource: an existing SecureString parameter
 CFNCOMPAT_TEST_SECRET_ID=...        # TestAccSecretsManagerSecretValueDataSource: an existing JSON secret with a "password" key
 CFNCOMPAT_TEST_LAMBDA_ARN=...       # TestAccCustomResource: a deployed CFN custom-resource handler

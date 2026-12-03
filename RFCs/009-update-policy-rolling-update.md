@@ -2,9 +2,9 @@
 
 |  |  |
 |---|---|
-| **Status:** | Implemented (v1), not yet verified on AWS |
+| **Status:** | Implemented (v1). Verified on AWS 2026-12-03 (us-east-1, Terraform 1.17.0, awscc 1.111.0): all nine real-AWS acceptance tests pass, seven of them also on OpenTofu 1.13.2 ([results](update-policy/live-test-results.md)) |
 | **Companion:** | `005-custom-resource-polyfill.md` (lenient Configure, narrow AWS interfaces, Read no-op), `006-pseudo-parameter-polyfill.md`, `007-dynamic-reference-polyfill.md` (endpoint-override precedent) |
-| **Details:** | [`update-policy/field-mapping.md`](update-policy/field-mapping.md): translation maths, defaults, validators, edge cases |
+| **Details:** | [`update-policy/field-mapping.md`](update-policy/field-mapping.md): translation maths, defaults, validators, edge cases; [`update-policy/live-test-results.md`](update-policy/live-test-results.md): what AWS did |
 | **Depends on (later):** | RFC 008, the cfn-signal design, for every signal-dependent field (§7) |
 
 Tags: **[code]** verified in this repository or in a pinned dependency, **[cited]** AWS or Terraform
@@ -79,8 +79,8 @@ alarm_specification = { alarms }, scale_in_protected_instances, standby_instance
 CloudFormation's field names. Field-by-field rules are in the details file.
 
 **The template is hashed from `launch_template_data`, not taken from `latest_version_number`**:
-awscc marks `latest_version_number` `UseStateForUnknown` [reading of the awscc generated schema], so
-a plan would show the old version as known. The provider resolves the version number at apply
+awscc marks `latest_version_number` `UseStateForUnknown` and does not re-read it after the template
+update, so it stays one version behind until the next apply [verified on AWS]. The provider resolves the version number at apply
 (`ec2:DescribeLaunchTemplateVersions`), which keeps `AutoRollback` legal. `$Latest` and `$Default`
 are refused, and so is a version whose AMI is an SSM parameter alias, because Auto Scaling refuses
 rollback for both [cited].
@@ -117,14 +117,15 @@ configuration error reported only when a roll actually needs AWS (lenient Config
 |---|---|---|
 | A roll trigger changes | Rolls inside the group update; dependents wait | The group resource applies its other changes; this resource rolls; dependents wait through `depends_on` |
 | Only the policy changes | No roll | No roll; state updated |
-| Refresh fails or an alarm fires | Stack rollback starts a new refresh back to the old configuration [cited] | Mode B: `AutoRollback` reverses the replacements, the group keeps its old configuration, the apply errors, state is unchanged and the next apply retries. Mode A: the fleet stays mixed |
+| Refresh fails or an alarm fires | Stack rollback starts a new refresh back to the old configuration [cited] | Mode B: `AutoRollback` reverses the replacements, the group keeps its old configuration, the apply errors, state is unchanged and the next apply retries [verified on AWS, alarm]. Mode A: the fleet stays mixed. A launch failure fails the refresh only after an hour of retries [cited] |
+| Desired configuration cannot launch (for example AMI and instance type architectures differ) | The update fails | `StartInstanceRefresh` refuses it before replacing anything; error, processes resumed, change stays planned [verified on AWS] |
 | `RollbackFailed` | `UPDATE_ROLLBACK_FAILED` | Error naming the refresh id and reason; repair manually, then apply |
 | Ctrl-C | Cancelling an update rolls back | Mode B: rollback, bounded wait, error. Mode A: cancel, error |
 | Refresh already running | The stack update fails [reading] | Error naming its id; it is not cancelled |
 | `timeout` expires | 36 h resource timeout | Same as Ctrl-C |
 | Polling `DescribeInstanceRefreshes` fails | Not applicable | Retried; after 15 minutes of unbroken failures, same as Ctrl-C |
 | The apply is hard-killed, or resuming fails | Not applicable | Processes it suspended stay suspended. The next roll treats them as the operator's and leaves them alone, with a warning naming them; resume them by hand. Nothing durable records what cfncompat suspended: private state is written only when the RPC returns, so it cannot survive a kill, and a marker tag on the group would show as drift on the group resource |
-| Group has no instances | Nothing to roll [reading] | Mode A: nothing. Mode B: the desired configuration is saved with `UpdateAutoScalingGroup`, since no refresh will save it |
+| Group has no instances | Nothing to roll [reading] | Mode A: nothing. Mode B: the desired configuration is saved with `UpdateAutoScalingGroup`, since no refresh will save it [verified on AWS] |
 | Destroy / import / drift | Nothing to delete | No-op / unsupported / Read no-op |
 
 A refresh can run for hours, longer than a fixed STS session in environment variables. Use an
@@ -181,19 +182,19 @@ permissions `ec2:RunInstances`, `ec2:CreateTags` and `iam:PassRole` for an insta
   resolved version, refuses a refresh started outside, and drives the timeout rollback until the
   emulator reports `RollbackSuccessful`. Emulators do not model health percentages or batch sizing,
   and their rollback is not evidence of AWS's.
-- **Acceptance, real AWS** (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1`, launches t4g.nano instances): (1) a
-  template change rolls and the next plan is empty; (2) an AMI that cannot launch is rolled back and
-  the change stays planned; (3) the timeout rollback path, standing in for Ctrl-C, which the harness
-  cannot send; (4) CDK's default `SuspendProcesses`, HealthCheck included, does not stall the refresh;
-  (5) scale-in protected instances are replaced; (6) an awscc group update that switches the
-  template starts no refresh by itself. **Written, not yet run.**
+- **Acceptance, real AWS** (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1`, launches t4g instances): (1) a
+  template change rolls once; (2) an alarm-failed refresh is undone by `AutoRollback`; (3) timeout
+  rollback, standing in for Ctrl-C; (4) CDK's default `SuspendProcesses` does not stall the refresh;
+  (5) protected instances are replaced; (6) a Cloud Control template switch starts no refresh; plus a
+  refused template, the empty group and a subnet-only change. All pass (see the results file).
 
 ## 11. Open items
 
-- Every [reading] above, and in particular (6): whether the Cloud Control group handler starts a
-  refresh by itself. If it does, mode A would roll twice.
-- Saving the desired configuration on an empty group with `UpdateAutoScalingGroup` is untested on
-  AWS.
+- (6) is answered: a Cloud Control group update that switches the template starts no refresh, so
+  mode A cannot roll twice. But that handler currently fails every update of a group (it rejects the
+  `SuspendedProcesses` it reads back), so awscc cannot change any group property today; mode B's
+  `ignore_changes` keeps the template out of those updates, other properties are still affected.
+- Remaining [reading] items: CloudFormation's own behaviour where marked, and fidelity of batch sizes.
 - A rollback reverts only the parts carried in `DesiredConfiguration`. Other properties the group
   resource changed in the same apply (subnets, sizes) stay changed, unlike a CloudFormation rollback.
 - `mixed_instances_policy_json` must use JSON numbers; CloudFormation also accepts numeric strings.
