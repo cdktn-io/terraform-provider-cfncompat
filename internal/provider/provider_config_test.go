@@ -332,6 +332,8 @@ func TestProviderEndpointsModelToEndpointsConfig(t *testing.T) {
 		S3:     types.StringValue("http://s3.example"),
 		STS:    types.StringValue("http://sts.example"),
 		EC2:    types.StringValue("http://ec2.example"),
+
+		AutoScaling: types.StringValue("http://autoscaling.example"),
 	}
 	want := EndpointsConfig{
 		Lambda: "http://lambda.example",
@@ -339,6 +341,8 @@ func TestProviderEndpointsModelToEndpointsConfig(t *testing.T) {
 		S3:     "http://s3.example",
 		STS:    "http://sts.example",
 		EC2:    "http://ec2.example",
+
+		AutoScaling: "http://autoscaling.example",
 	}
 	if got := model.toEndpointsConfig(); got != want {
 		t.Errorf("toEndpointsConfig() = %+v, want %+v", got, want)
