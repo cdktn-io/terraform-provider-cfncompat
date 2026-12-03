@@ -59,6 +59,7 @@ func newFakeASG(desired int32) *fakeASG {
 	return &fakeASG{group: astypes.AutoScalingGroup{
 		AutoScalingGroupName: aws.String("asg"),
 		DesiredCapacity:      aws.Int32(desired),
+		LaunchTemplate:       &astypes.LaunchTemplateSpecification{LaunchTemplateId: aws.String("lt-1"), Version: aws.String("1")},
 	}}
 }
 
@@ -186,8 +187,10 @@ func (f *fakeASG) UpdateAutoScalingGroup(_ context.Context, in *autoscaling.Upda
 type fakeEC2 struct {
 	latest  int64
 	imageID string
-	err     error
-	inputs  []*ec2.DescribeLaunchTemplateVersionsInput
+	// images overrides imageID per resolved version number.
+	images map[int64]string
+	err    error
+	inputs []*ec2.DescribeLaunchTemplateVersionsInput
 }
 
 func (f *fakeEC2) DescribeLaunchTemplateVersions(_ context.Context, in *ec2.DescribeLaunchTemplateVersionsInput, _ ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplateVersionsOutput, error) {
@@ -204,6 +207,9 @@ func (f *fakeEC2) DescribeLaunchTemplateVersions(_ context.Context, in *ec2.Desc
 		n = parsed
 	}
 	image := f.imageID
+	if v, ok := f.images[n]; ok {
+		image = v
+	}
 	if image == "" {
 		image = "ami-0123456789abcdef0"
 	}
@@ -703,6 +709,61 @@ func TestRollLaunchTemplateRefusals(t *testing.T) {
 		_, err := testEngine(f, &fakeEC2{err: errors.New("not found")}).Roll(context.Background(), modeBRolling())
 		if err == nil || !strings.Contains(err.Error(), "resolving version $Latest") {
 			t.Fatalf("error = %v", err)
+		}
+	})
+}
+
+func TestRollRefusesGroupThatCannotRollBack(t *testing.T) {
+	t.Parallel()
+	ssm := "resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+	cases := []struct {
+		name  string
+		group func(g *astypes.AutoScalingGroup)
+		ec2   *fakeEC2
+		want  string
+	}{
+		{name: "group on $Latest", want: "$Latest", group: func(g *astypes.AutoScalingGroup) {
+			g.LaunchTemplate.Version = aws.String("$Latest")
+		}},
+		{name: "group on $Default", want: "$Default", group: func(g *astypes.AutoScalingGroup) {
+			g.LaunchTemplate.Version = aws.String("$Default")
+		}},
+		{name: "group version unset", want: "unset", group: func(g *astypes.AutoScalingGroup) {
+			g.LaunchTemplate.Version = nil
+		}},
+		{name: "mixed policy override on $Latest", want: "lt-9", group: func(g *astypes.AutoScalingGroup) {
+			g.LaunchTemplate = nil
+			g.MixedInstancesPolicy = &astypes.MixedInstancesPolicy{LaunchTemplate: &astypes.LaunchTemplate{
+				LaunchTemplateSpecification: &astypes.LaunchTemplateSpecification{LaunchTemplateId: aws.String("lt-1"), Version: aws.String("2")},
+				Overrides: []astypes.LaunchTemplateOverrides{{LaunchTemplateSpecification: &astypes.LaunchTemplateSpecification{
+					LaunchTemplateId: aws.String("lt-9"), Version: aws.String("$Latest")}}},
+			}}
+		}},
+		// The desired version 5 has a plain AMI; the saved version 1 has not.
+		{name: "group version takes its AMI from SSM", want: "SSM parameter", group: func(*astypes.AutoScalingGroup) {},
+			ec2: &fakeEC2{latest: 5, images: map[int64]string{1: ssm}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeASG(2)
+			tc.group(&f.group)
+			_, err := testEngine(f, tc.ec2).Roll(context.Background(), modeBRolling())
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "AutoRollback") {
+				t.Fatalf("error = %v, want it to mention %q and AutoRollback", err, tc.want)
+			}
+			if f.did("SuspendProcesses") || f.did("StartInstanceRefresh") {
+				t.Errorf("calls = %v: refused only after touching the group", f.calls)
+			}
+		})
+	}
+	t.Run("mode A has no rollback to refuse", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"Successful"}
+		f.group.LaunchTemplate.Version = aws.String("$Latest")
+		if _, err := testEngine(f, nil).Roll(context.Background(), modeARolling()); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

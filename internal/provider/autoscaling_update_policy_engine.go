@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
@@ -140,6 +141,11 @@ func (e *asgRefreshEngine) Roll(ctx context.Context, req rollRequest) (result ro
 	capacity := aws.ToInt32(group.DesiredCapacity)
 	if capacity == 0 {
 		return e.applyWithoutInstances(ctx, req, desired)
+	}
+	if req.ownsConfiguration() {
+		if err := e.checkGroupRollbackable(ctx, group); err != nil {
+			return rollResult{}, err
+		}
 	}
 
 	var prefs *astypes.RefreshPreferences
@@ -304,10 +310,7 @@ func (e *asgRefreshEngine) resolveDesiredConfiguration(ctx context.Context, req 
 
 // pinLaunchTemplateVersion sets spec.Version to the resolved number in place.
 func (e *asgRefreshEngine) pinLaunchTemplateVersion(ctx context.Context, spec *astypes.LaunchTemplateSpecification) error {
-	label := aws.ToString(spec.LaunchTemplateId)
-	if label == "" {
-		label = aws.ToString(spec.LaunchTemplateName)
-	}
+	label := launchTemplateLabel(spec)
 	if err := checkLaunchTemplateVersion(aws.ToString(spec.Version)); err != nil {
 		return fmt.Errorf("launch template %s: %w", label, err)
 	}
@@ -315,6 +318,57 @@ func (e *asgRefreshEngine) pinLaunchTemplateVersion(ctx context.Context, spec *a
 	if version == "" {
 		version = "$Latest"
 	}
+	v, err := e.describeLaunchTemplateVersion(ctx, spec, version)
+	if err != nil {
+		return err
+	}
+	if image := ssmAliasImage(v); image != "" {
+		return fmt.Errorf("launch template %s version %d takes its AMI from an SSM parameter (%s); Auto Scaling "+
+			"refuses AutoRollback for such templates, so the update policy cannot own this rollout. Resolve "+
+			"the AMI id into the template instead", label, aws.ToInt64(v.VersionNumber), image)
+	}
+	spec.Version = aws.String(strconv.FormatInt(aws.ToInt64(v.VersionNumber), 10))
+	return nil
+}
+
+// checkGroupRollbackable applies Auto Scaling's rollback restrictions to the
+// configuration the group has saved, which a rollback returns to, so a bad
+// one fails here and not at StartInstanceRefresh after processes were suspended.
+func (e *asgRefreshEngine) checkGroupRollbackable(ctx context.Context, group *astypes.AutoScalingGroup) error {
+	specs := mixedPolicyLaunchTemplateSpecs(group.MixedInstancesPolicy)
+	if group.LaunchTemplate != nil {
+		specs = append([]*astypes.LaunchTemplateSpecification{group.LaunchTemplate}, specs...)
+	}
+	name := aws.ToString(group.AutoScalingGroupName)
+	for _, spec := range specs {
+		label := launchTemplateLabel(spec)
+		version := aws.ToString(spec.Version)
+		if version == "" || strings.EqualFold(version, "$Latest") || strings.EqualFold(version, "$Default") {
+			shown := version
+			if shown == "" {
+				shown = "unset (the API's $Default)"
+			}
+			return fmt.Errorf("the Auto Scaling group %q has launch template %s saved with version %s; Auto Scaling "+
+				"refuses AutoRollback when the group uses $Latest or $Default, so the update policy cannot own this "+
+				"rollout. Save a version number on the group (for example the template's latest_version_number) "+
+				"and apply again", name, label, shown)
+		}
+		v, err := e.describeLaunchTemplateVersion(ctx, spec, version)
+		if err != nil {
+			return err
+		}
+		if image := ssmAliasImage(v); image != "" {
+			return fmt.Errorf("the Auto Scaling group %q runs launch template %s version %s, which takes its AMI from an "+
+				"SSM parameter (%s); Auto Scaling refuses AutoRollback back to such a template, so the update "+
+				"policy cannot own this rollout. Save a version with a resolved AMI id on the group first",
+				name, label, version, image)
+		}
+	}
+	return nil
+}
+
+func (e *asgRefreshEngine) describeLaunchTemplateVersion(ctx context.Context, spec *astypes.LaunchTemplateSpecification, version string) (ec2types.LaunchTemplateVersion, error) {
+	label := launchTemplateLabel(spec)
 	in := &ec2.DescribeLaunchTemplateVersionsInput{Versions: []string{version}}
 	if spec.LaunchTemplateId != nil {
 		in.LaunchTemplateId = spec.LaunchTemplateId
@@ -323,20 +377,28 @@ func (e *asgRefreshEngine) pinLaunchTemplateVersion(ctx context.Context, spec *a
 	}
 	out, err := e.ec2.DescribeLaunchTemplateVersions(ctx, in)
 	if err != nil {
-		return fmt.Errorf("resolving version %s of launch template %s: %w", version, label, err)
+		return ec2types.LaunchTemplateVersion{}, fmt.Errorf("resolving version %s of launch template %s: %w", version, label, err)
 	}
 	if len(out.LaunchTemplateVersions) != 1 || out.LaunchTemplateVersions[0].VersionNumber == nil {
-		return fmt.Errorf("resolving version %s of launch template %s: expected one version, got %d",
+		return ec2types.LaunchTemplateVersion{}, fmt.Errorf("resolving version %s of launch template %s: expected one version, got %d",
 			version, label, len(out.LaunchTemplateVersions))
 	}
-	v := out.LaunchTemplateVersions[0]
-	if v.LaunchTemplateData != nil && strings.HasPrefix(aws.ToString(v.LaunchTemplateData.ImageId), "resolve:ssm:") {
-		return fmt.Errorf("launch template %s version %d takes its AMI from an SSM parameter (%s); Auto Scaling "+
-			"refuses AutoRollback for such templates, so the update policy cannot own this rollout. Resolve "+
-			"the AMI id into the template instead", label, aws.ToInt64(v.VersionNumber), aws.ToString(v.LaunchTemplateData.ImageId))
+	return out.LaunchTemplateVersions[0], nil
+}
+
+func launchTemplateLabel(spec *astypes.LaunchTemplateSpecification) string {
+	if id := aws.ToString(spec.LaunchTemplateId); id != "" {
+		return id
 	}
-	spec.Version = aws.String(strconv.FormatInt(aws.ToInt64(v.VersionNumber), 10))
-	return nil
+	return aws.ToString(spec.LaunchTemplateName)
+}
+
+// ssmAliasImage returns the version's AMI when it is an SSM parameter alias.
+func ssmAliasImage(v ec2types.LaunchTemplateVersion) string {
+	if v.LaunchTemplateData != nil && strings.HasPrefix(aws.ToString(v.LaunchTemplateData.ImageId), "resolve:ssm:") {
+		return aws.ToString(v.LaunchTemplateData.ImageId)
+	}
+	return ""
 }
 
 // wait polls the refresh to a terminal status. Ctrl-C and the timeout both

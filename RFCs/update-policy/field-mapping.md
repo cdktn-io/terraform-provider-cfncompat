@@ -89,6 +89,12 @@ are sent explicitly [cited]:
   the whole translation [reading; a unit test covers distribution, overrides and instance requirements]. Every launch template specification in it, the group's and each
   override's, is pinned to a number the same way. Numbers must be JSON numbers.
 - `$Latest` and `$Default` are refused at plan time when the value is known, and again at apply.
+- **The group's saved configuration** is checked too in mode B, before anything is suspended: a
+  rollback returns to it, and Auto Scaling refuses rollback when the group uses `$Latest` or
+  `$Default` (an unset version is `$Default` [cited, `LaunchTemplateSpecification`]) or a template
+  whose AMI is an SSM parameter alias [cited, `RefreshPreferences.AutoRollback`]. The saved version
+  is read with one more `DescribeLaunchTemplateVersions` call per template. Without this check the
+  refusal would arrive as a raw validation error from `StartInstanceRefresh`.
 
 ## 5. Validators (plan time, hand-rolled)
 
