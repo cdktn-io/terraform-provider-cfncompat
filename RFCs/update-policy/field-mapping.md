@@ -118,9 +118,12 @@ Cross-field checks that involve a value still unknown at plan time wait for appl
   `RollbackFailed` (errors). `Baking` and `RollbackInProgress` keep polling.
 - Ctrl-C or `timeout` in mode B: `RollbackInstanceRefresh`, then poll for a terminal status for up
   to 10 minutes. If the rollback call fails because the refresh already finished, the final status is
-  reported (and `Successful` counts as success). If the grace period ends first, the error says the
-  rollback continues in AWS.
-- Ctrl-C or `timeout` in mode A: `CancelInstanceRefresh`, then return.
+  reported (and `Successful` counts as success). A rollback that ends in `RollbackFailed` (or any
+  terminal status other than `RollbackSuccessful`) is reported with the same wording as a refresh that
+  ended there, including "repair the group manually". If the grace period ends first, the error says
+  the rollback continues in AWS.
+- Ctrl-C or `timeout` in mode A: `CancelInstanceRefresh`, then return. If the cancel call fails
+  because the refresh already finished, its final status is reported the same way.
 - A polling error that is not a cancellation is logged and retried at the normal interval. The
   `timeout` still applies while polls fail. Once polls have failed without a break for 15 minutes,
   the roll is interrupted as for Ctrl-C (rollback in mode B, cancel in mode A), so a refresh that

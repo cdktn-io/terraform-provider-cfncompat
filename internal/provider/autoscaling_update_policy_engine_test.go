@@ -571,6 +571,9 @@ func TestRollTimeoutRollsBack(t *testing.T) {
 	if !f.did("RollbackInstanceRefresh") {
 		t.Error("no rollback on timeout")
 	}
+	if len(f.resumed) != 1 || !f.resumeCtxOK {
+		t.Errorf("resumed %v (live context %v) after the timeout", f.resumed, f.resumeCtxOK)
+	}
 }
 
 func TestRollTimeoutModeACancels(t *testing.T) {
@@ -583,6 +586,96 @@ func TestRollTimeoutModeACancels(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "timeout") || !f.did("CancelInstanceRefresh") {
 		t.Fatalf("error = %v, calls = %v", err, f.calls)
 	}
+	if len(f.resumed) != 1 || !f.resumeCtxOK {
+		t.Errorf("resumed %v (live context %v) after the timeout", f.resumed, f.resumeCtxOK)
+	}
+}
+
+func TestRollInterruptFailures(t *testing.T) {
+	t.Parallel()
+	cancelAtFirstPoll := func(f *fakeASG) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		f.onPoll = func(n int) {
+			if n == 1 {
+				cancel()
+			}
+		}
+		return ctx
+	}
+	t.Run("mode A: refresh finished before the cancel", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress", "Successful"}
+		f.cancelErr = &astypes.ActiveInstanceRefreshNotFoundFault{}
+		res, err := testEngine(f, nil).Roll(cancelAtFirstPoll(f), modeARolling())
+		if err != nil || res.Status != "Successful" {
+			t.Errorf("got %+v, %v; want the refresh that finished meanwhile reported as success", res, err)
+		}
+	})
+	t.Run("mode A: refresh failed before the cancel", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.reason = "launch failed"
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress", "Failed"}
+		f.cancelErr = &astypes.ActiveInstanceRefreshNotFoundFault{}
+		res, err := testEngine(f, nil).Roll(cancelAtFirstPoll(f), modeARolling())
+		if err == nil || !strings.Contains(err.Error(), "ended in status Failed") || !strings.Contains(err.Error(), "launch failed") ||
+			res.Status != "Failed" {
+			t.Errorf("got %+v, %v", res, err)
+		}
+	})
+	t.Run("mode A: cancel fails while running", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
+		f.cancelErr = errors.New("access denied")
+		_, err := testEngine(f, nil).Roll(cancelAtFirstPoll(f), modeARolling())
+		if err == nil || !strings.Contains(err.Error(), "cancelling it failed") || !strings.Contains(err.Error(), "access denied") {
+			t.Errorf("error = %v", err)
+		}
+		if !f.resumeCtxOK || len(f.resumed) != 1 {
+			t.Error("processes not resumed")
+		}
+	})
+	t.Run("mode B: rollback call fails while running", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
+		f.rollbackEr = errors.New("not authorized to perform autoscaling:RollbackInstanceRefresh")
+		_, err := testEngine(f, nil).Roll(cancelAtFirstPoll(f), modeBRolling())
+		if err == nil || !strings.Contains(err.Error(), "starting its rollback failed") || !strings.Contains(err.Error(), "not authorized") {
+			t.Errorf("error = %v", err)
+		}
+		if !f.resumeCtxOK || len(f.resumed) != 1 {
+			t.Error("processes not resumed")
+		}
+	})
+	t.Run("mode B: rollback call fails after the refresh failed", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.reason = "alarm"
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress", "RollbackFailed"}
+		f.rollbackEr = &astypes.ActiveInstanceRefreshNotFoundFault{}
+		res, err := testEngine(f, nil).Roll(cancelAtFirstPoll(f), modeBRolling())
+		if err == nil || !strings.Contains(err.Error(), "repair the group manually") || res.Status != "RollbackFailed" {
+			t.Errorf("got %+v, %v", res, err)
+		}
+	})
+	t.Run("mode B: the rollback itself fails", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeASG(2)
+		f.reason = "old AMI deregistered"
+		f.statuses = []astypes.InstanceRefreshStatus{"InProgress"}
+		f.afterRoll = []astypes.InstanceRefreshStatus{"RollbackFailed"}
+		res, err := testEngine(f, nil).Roll(cancelAtFirstPoll(f), modeBRolling())
+		if err == nil || !strings.Contains(err.Error(), "interrupted") || !strings.Contains(err.Error(), "repair the group manually") ||
+			strings.Contains(err.Error(), "so it was rolled back") || !strings.Contains(err.Error(), "old AMI deregistered") {
+			t.Errorf("error = %v", err)
+		}
+		if res.Status != "RollbackFailed" {
+			t.Errorf("status = %q", res.Status)
+		}
+	})
 }
 
 func TestRollInterruptAfterSuccessIsSuccess(t *testing.T) {

@@ -519,6 +519,10 @@ func (e *asgRefreshEngine) interrupt(ctx context.Context, req rollRequest, id, w
 		defer cancel()
 		_, err := e.asg.CancelInstanceRefresh(cctx, &autoscaling.CancelInstanceRefreshInput{AutoScalingGroupName: aws.String(req.GroupName)})
 		if err != nil {
+			// Nothing is cancellable once the refresh has finished; report how it ended.
+			if settled, ok := e.settledRefresh(cctx, req.GroupName, id); ok {
+				return settled, asgRefreshOutcome(req, settled)
+			}
 			return res, fmt.Errorf("%s during instance refresh %s of Auto Scaling group %q, and cancelling it failed "+
 				"(it may still be running): %w", why, id, req.GroupName, err)
 		}
@@ -533,12 +537,8 @@ func (e *asgRefreshEngine) interrupt(ctx context.Context, req rollRequest, id, w
 	tflog.Warn(ctx, "rolling back instance refresh", map[string]any{"group": req.GroupName, "instance_refresh_id": id, "reason": why})
 	if _, err := e.asg.RollbackInstanceRefresh(gctx, &autoscaling.RollbackInstanceRefreshInput{AutoScalingGroupName: aws.String(req.GroupName)}); err != nil {
 		// The refresh may have reached a terminal status meanwhile; report that.
-		if r, derr := e.describeRefresh(gctx, req.GroupName, id); derr == nil && asgRefreshTerminal(r.Status) {
-			res.Status, res.StatusReason = string(r.Status), aws.ToString(r.StatusReason)
-			if r.Status == astypes.InstanceRefreshStatusSuccessful {
-				return res, nil
-			}
-			return res, asgRefreshOutcome(req, res)
+		if settled, ok := e.settledRefresh(gctx, req.GroupName, id); ok {
+			return settled, asgRefreshOutcome(req, settled)
 		}
 		return res, fmt.Errorf("%s during instance refresh %s of Auto Scaling group %q, and starting its rollback "+
 			"failed (it may still be running): %w", why, id, req.GroupName, err)
@@ -548,9 +548,16 @@ func (e *asgRefreshEngine) interrupt(ctx context.Context, req rollRequest, id, w
 		r, err := e.describeRefresh(gctx, req.GroupName, id)
 		if err == nil {
 			res.Status, res.StatusReason = string(r.Status), aws.ToString(r.StatusReason)
-			if asgRefreshTerminal(r.Status) {
+			switch {
+			case r.Status == astypes.InstanceRefreshStatusRollbackSuccessful:
 				return res, fmt.Errorf("%s during instance refresh %s of Auto Scaling group %q, so it was rolled "+
 					"back; it ended in status %s%s. Apply again to retry", why, id, req.GroupName, r.Status, asgReasonSuffix(res.StatusReason))
+			case r.Status == astypes.InstanceRefreshStatusSuccessful:
+				return res, nil
+			case asgRefreshTerminal(r.Status):
+				// RollbackFailed and the like need asgRefreshOutcome's wording (manual repair).
+				return res, fmt.Errorf("%s during instance refresh %s of Auto Scaling group %q and a rollback was "+
+					"requested, but: %w", why, id, req.GroupName, asgRefreshOutcome(req, res))
 			}
 		}
 		timer := time.NewTimer(e.jitter())
@@ -563,6 +570,16 @@ func (e *asgRefreshEngine) interrupt(ctx context.Context, req rollRequest, id, w
 		case <-timer.C:
 		}
 	}
+}
+
+// settledRefresh returns the refresh when it has already reached a terminal
+// status, for asgRefreshOutcome to report (Successful is no error).
+func (e *asgRefreshEngine) settledRefresh(ctx context.Context, group, id string) (rollResult, bool) {
+	r, err := e.describeRefresh(ctx, group, id)
+	if err != nil || !asgRefreshTerminal(r.Status) {
+		return rollResult{}, false
+	}
+	return rollResult{RefreshID: id, Status: string(r.Status), StatusReason: aws.ToString(r.StatusReason)}, true
 }
 
 func asgReasonSuffix(reason string) string {
