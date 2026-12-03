@@ -18,6 +18,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	"github.com/aws/aws-sdk-go-v2/service/cloudcontrol"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
@@ -49,7 +51,7 @@ var testAccAutoscalingExternalProviders = map[string]rtresource.ExternalProvider
 type testAccASGConfig struct {
 	Name           string
 	InstanceType   string
-	ImageID        string // empty means the current AL2023 arm64 AMI
+	X86Image       bool // an AL2023 x86_64 AMI, which the arm64 t4g types cannot launch
 	Protected      bool
 	PolicyBody     string // the rolling_update or instance_refresh block
 	Timeout        int
@@ -57,12 +59,13 @@ type testAccASGConfig struct {
 	DesiredInstNum int
 	Empty          bool   // desired capacity 0, the empty-group path
 	Subnets        string // HCL for vpc_zone_identifier; empty means every default subnet
+	Extra          string // more HCL appended to the configuration
 }
 
 func (c testAccASGConfig) render() string {
 	image := `data.cfncompat_ssm_parameter_value.ami.value`
-	if c.ImageID != "" {
-		image = fmt.Sprintf("%q", c.ImageID)
+	if c.X86Image {
+		image = `data.cfncompat_ssm_parameter_value.ami_x86.value`
 	}
 	desired := c.DesiredInstNum
 	if desired == 0 {
@@ -120,6 +123,11 @@ data "cfncompat_ssm_parameter_value" "ami" {
   value_type = "AWS::EC2::Image::Id"
 }
 
+data "cfncompat_ssm_parameter_value" "ami_x86" {
+  name       = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+  value_type = "AWS::EC2::Image::Id"
+}
+
 resource "awscc_ec2_launch_template" "lt" {
   launch_template_name = %[1]q
   launch_template_data = {
@@ -142,7 +150,8 @@ resource "awscc_autoscaling_auto_scaling_group" "asg" {
   %[6]s
 }
 %[7]s
-`, c.Name, image, c.InstanceType, desired, c.Protected, lifecycle, policy, subnets)
+%[9]s
+`, c.Name, image, c.InstanceType, desired, c.Protected, lifecycle, policy, subnets, c.Extra)
 }
 
 const testAccRollingBody = `rolling_update = {
@@ -355,16 +364,35 @@ func TestAccAutoscalingUpdatePolicy_rollsOnTemplateChange(t *testing.T) {
 // Terraform wraps diagnostics at 78 columns, so the expected messages match
 // any whitespace between words.
 
-// Test (2): an AMI that cannot launch fails the refresh; AutoRollback keeps
-// the group on the old version, and the next plan shows the change again.
-// Only Auto Scaling's own rollback says "failed and was rolled back": the
-// provider's timeout rollback words it differently.
+// Test (2): a refresh Auto Scaling fails is undone by AutoRollback, the group keeps
+// version 1 and the change stays planned. Launch failures fail a refresh only after
+// an hour of retries, so a breached alarm fails it; only that rollback says "failed and was rolled back".
 func TestAccAutoscalingUpdatePolicy_autoRollback(t *testing.T) {
 	testAccAutoscalingPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc009")
-	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: testAccRollingBody, Timeout: 3600}
-	broken := base
-	broken.ImageID = "ami-00000000000000000"
+	alarm := fmt.Sprintf(`
+resource "aws_cloudwatch_metric_alarm" "rollback" {
+  alarm_name          = %[1]q
+  namespace           = %[2]q
+  metric_name         = %[3]q
+  dimensions          = { AutoScalingGroupName = %[1]q }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+}
+`, name, testAccAlarmNamespace, testAccAlarmMetric)
+	body := `instance_refresh = {
+    preferences = {
+      instance_warmup     = 300
+      alarm_specification = { alarms = [aws_cloudwatch_metric_alarm.rollback.alarm_name] }
+    }
+  }`
+	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: body, Timeout: 3600, Extra: alarm}
+	changed := base
+	changed.InstanceType = "t4g.micro"
 
 	rtresource.Test(t, rtresource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -372,11 +400,15 @@ func TestAccAutoscalingUpdatePolicy_autoRollback(t *testing.T) {
 		Steps: []rtresource.TestStep{
 			{Config: base.render()},
 			{
-				Config:      broken.render(),
+				PreConfig: func() {
+					testAccWaitAlarmOK(t, name)
+					go testAccBreachAlarmDuringRefresh(t, name)
+				},
+				Config:      changed.render(),
 				ExpectError: regexp.MustCompile(`failed\s+and\s+was\s+rolled\s+back`),
 			},
 			{
-				Config:             broken.render(),
+				Config:             changed.render(),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 			},
@@ -387,6 +419,111 @@ func TestAccAutoscalingUpdatePolicy_autoRollback(t *testing.T) {
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					testAccCheckGroupTemplateVersion(t, name, "1"),
 					testAccCheckLatestRefreshStatus(t, name, astypes.InstanceRefreshStatusRollbackSuccessful),
+				),
+			},
+		},
+	})
+}
+
+const (
+	testAccAlarmNamespace = "cfncompat/acctest"
+	testAccAlarmMetric    = "RollbackTrigger"
+)
+
+// testAccWaitAlarmOK reports a 0 for the alarm's metric and waits for the
+// alarm to leave INSUFFICIENT_DATA: StartInstanceRefresh refuses that state.
+func testAccWaitAlarmOK(t *testing.T, name string) {
+	ctx := context.Background()
+	cw := cloudwatch.NewFromConfig(testAccAWSConfig(t))
+	for end := time.Now().Add(10 * time.Minute); time.Now().Before(end); time.Sleep(15 * time.Second) {
+		if err := testAccPutAlarmMetric(ctx, cw, name, 0); err != nil {
+			t.Logf("PutMetricData: %v", err)
+		}
+		out, err := cw.DescribeAlarms(ctx, &cloudwatch.DescribeAlarmsInput{AlarmNames: []string{name}})
+		if err == nil && len(out.MetricAlarms) == 1 && out.MetricAlarms[0].StateValue == cwtypes.StateValueOk {
+			return
+		}
+	}
+	t.Fatalf("alarm %s did not reach OK within 10 minutes", name)
+}
+
+func testAccPutAlarmMetric(ctx context.Context, cw *cloudwatch.Client, name string, value float64) error {
+	_, err := cw.PutMetricData(ctx, &cloudwatch.PutMetricDataInput{
+		Namespace: aws.String(testAccAlarmNamespace),
+		MetricData: []cwtypes.MetricDatum{{
+			MetricName: aws.String(testAccAlarmMetric),
+			Dimensions: []cwtypes.Dimension{{Name: aws.String("AutoScalingGroupName"), Value: aws.String(name)}},
+			Value:      aws.Float64(value),
+		}},
+	})
+	return err
+}
+
+// testAccBreachAlarmDuringRefresh waits for a refresh to run on the group (the
+// alarm must be OK when it starts), then breaches the alarm's metric until the
+// refresh ends or 20 minutes pass.
+func testAccBreachAlarmDuringRefresh(t *testing.T, name string) {
+	ctx := context.Background()
+	asg := testAccASGClient(t)
+	cw := cloudwatch.NewFromConfig(testAccAWSConfig(t))
+	started := false
+	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); time.Sleep(15 * time.Second) {
+		out, err := asg.DescribeInstanceRefreshes(ctx, &autoscaling.DescribeInstanceRefreshesInput{AutoScalingGroupName: aws.String(name)})
+		if err != nil || len(out.InstanceRefreshes) == 0 {
+			continue
+		}
+		running := !asgRefreshTerminal(out.InstanceRefreshes[0].Status)
+		if started && !running {
+			return
+		}
+		if !running {
+			continue
+		}
+		started = true
+		if err := testAccPutAlarmMetric(ctx, cw, name, 1); err != nil {
+			t.Logf("PutMetricData: %v", err)
+		}
+	}
+}
+
+// StartInstanceRefresh validates the desired configuration up front: an AMI that
+// cannot run on the instance type is refused before any instance is touched, the
+// suspended processes are resumed, and the change stays planned.
+func TestAccAutoscalingUpdatePolicy_unlaunchableTemplateRefused(t *testing.T) {
+	testAccAutoscalingPreCheck(t)
+	name := acctest.RandomWithPrefix("cfncompat-rfc009")
+	body := `rolling_update = {
+    max_batch_size    = 1
+    suspend_processes = ["AZRebalance", "ScheduledActions"]
+  }`
+	base := testAccASGConfig{Name: name, InstanceType: "t4g.nano", PolicyBody: body}
+	broken := base
+	broken.X86Image = true
+
+	rtresource.Test(t, rtresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders:        testAccAutoscalingExternalProviders,
+		Steps: []rtresource.TestStep{
+			{Config: base.render()},
+			{
+				Config:      broken.render(),
+				ExpectError: regexp.MustCompile(`does\s+not\s+match\s+the\s+architecture`),
+			},
+			{
+				Config:             broken.render(),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					testAccCheckRefreshCount(t, name, 0),
+					testAccCheckNoSuspendedProcesses(t, name),
+					testAccCheckGroupTemplateVersion(t, name, "1"),
+				),
+			},
+			{
+				Config: base.render(),
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					testAccCheckRefreshCount(t, name, 0),
+					testAccCheckGroupTemplateVersion(t, name, "1"),
 				),
 			},
 		},
