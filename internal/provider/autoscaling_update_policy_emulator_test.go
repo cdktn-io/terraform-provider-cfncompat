@@ -29,7 +29,8 @@ import (
 
 // The emulator test checks wire shape and polling against a local AWS
 // emulator, never fidelity: the emulator does not reproduce health
-// percentages, batch sizing or real rollback.
+// percentages, batch sizing or real rollback. The image is maintainer-local
+// and not distributed; without it the test skips.
 const (
 	emulatorImage     = "aws-emulator:1.0.1029"
 	emulatorHomePort  = "9297"
@@ -251,17 +252,26 @@ func TestEmulatorAutoscalingUpdatePolicyPlumbing(t *testing.T) {
 		}
 	})
 
-	t.Run("timeout calls RollbackInstanceRefresh with the expected wire shape", func(t *testing.T) {
+	t.Run("timeout rolls back and the rollback settles", func(t *testing.T) {
 		short := req
 		short.LaunchTemplate = &launchTemplateInput{ID: ltID, Version: "1"}
 		short.Timeout = 300 * time.Millisecond
-		_, err := engine.Roll(ctx, short)
-		if err == nil || !strings.Contains(err.Error(), "timeout of 300ms was reached") {
-			t.Fatalf("Roll error = %v, want a timeout", err)
+		res, err := engine.Roll(ctx, short)
+		if err == nil || !strings.Contains(err.Error(), "timeout of 300ms was reached") ||
+			!strings.Contains(err.Error(), "so it was rolled back") {
+			t.Fatalf("Roll error = %v, want a timeout whose rollback settled", err)
 		}
-		t.Logf("interrupt outcome: %v", err)
-		if strings.Contains(err.Error(), "starting its rollback failed") {
-			t.Errorf("the emulator rejected RollbackInstanceRefresh: %v", err)
+		out, derr := asg.DescribeInstanceRefreshes(ctx, &autoscaling.DescribeInstanceRefreshesInput{
+			AutoScalingGroupName: aws.String(req.GroupName), InstanceRefreshIds: []string{res.RefreshID},
+		})
+		if derr != nil || len(out.InstanceRefreshes) != 1 {
+			t.Fatalf("DescribeInstanceRefreshes: %v", derr)
+		}
+		if s := out.InstanceRefreshes[0].Status; s != astypes.InstanceRefreshStatusRollbackSuccessful {
+			t.Errorf("refresh %s is %s, want RollbackSuccessful", res.RefreshID, s)
+		}
+		if v := aws.ToString(emulatorGroup(t, ctx, asg, req.GroupName).LaunchTemplate.Version); v != "2" {
+			t.Errorf("group saved launch template version %q after the rollback, want 2 (unchanged)", v)
 		}
 		if g := emulatorGroup(t, ctx, asg, req.GroupName); len(g.SuspendedProcesses) != 0 {
 			t.Errorf("processes left suspended after the timeout: %+v", g.SuspendedProcesses)
