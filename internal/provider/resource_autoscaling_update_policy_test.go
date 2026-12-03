@@ -342,9 +342,34 @@ func TestAutoscalingUpdatePolicyUpdateRollsOnTriggerChange(t *testing.T) {
 	if aws.ToInt32(f.started.Preferences.InstanceWarmup) != 60 {
 		t.Errorf("pause_time not translated: %+v", f.started.Preferences)
 	}
+	if !aws.ToBool(f.started.Preferences.SkipMatching) {
+		t.Error("a launch-template-only change must keep skip matching on")
+	}
 	if got.LastInstanceRefreshID.ValueString() != fakeRefreshID || got.LastStatus.ValueString() != "Successful" ||
 		!got.LastStatusReason.IsNull() || !got.Triggers.Equal(planned.Triggers) {
 		t.Errorf("state = %+v", got)
+	}
+}
+
+// A subnet move leaves the launch template matching, so skip matching would
+// replace nothing; CloudFormation's rolling update replaces every instance.
+func TestAutoscalingUpdatePolicyUpdateSubnetChangeReplacesMatching(t *testing.T) {
+	t.Parallel()
+	s := asgPolicySchema(t)
+	f := newFakeASG(2)
+	f.statuses = []astypes.InstanceRefreshStatus{"Successful"}
+	r := &AutoscalingUpdatePolicyResource{engine: testEngine(f, nil)}
+	prior := asgBaseModel(t, s)
+	planned := asgBaseModel(t, s)
+	planned.Triggers = asgTriggers(t, map[string]string{"launch_template": "h1", "vpc_zone_identifier": "subnet-b"})
+	planned.LastInstanceRefreshID, planned.LastStatus, planned.LastStatusReason = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+
+	resp, _ := runUpdate(t, r, s, prior, planned)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if f.started == nil || f.started.Preferences.SkipMatching == nil || *f.started.Preferences.SkipMatching {
+		t.Errorf("SkipMatching = %v, want false for a subnet-only change", f.started)
 	}
 }
 

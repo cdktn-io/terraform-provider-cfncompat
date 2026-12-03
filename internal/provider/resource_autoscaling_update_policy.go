@@ -181,7 +181,9 @@ func (r *AutoscalingUpdatePolicyResource) Schema(_ context.Context, _ resource.S
 				Required:    true,
 				MarkdownDescription: "The CloudFormation roll-trigger properties of the group rendered as strings " +
 					"(for RollingUpdate: launch configuration, launch template, subnets, placement group; for " +
-					"InstanceRefresh also the mixed instances policy and availability zones). A change in any value rolls the group.",
+					"InstanceRefresh also the mixed instances policy and availability zones). A change in any value rolls the group. " +
+					"With `rolling_update`, skip matching is used only when `launch_template` is the sole changed key: " +
+					"any other changed key replaces every instance, as CloudFormation does.",
 			},
 			"rolling_update": schema.SingleNestedAttribute{
 				Optional: true,
@@ -431,8 +433,12 @@ func (r *AutoscalingUpdatePolicyResource) Update(ctx context.Context, req resour
 		return
 	}
 
+	changed := changedTriggerKeys(ctx, state.Triggers, plan.Triggers)
+	if rollReq.RollingUpdate != nil {
+		rollReq.RollingUpdate.ReplaceMatching = !skipMatchingSeesTriggers(changed)
+	}
 	tflog.Info(ctx, "roll triggers changed, rolling the Auto Scaling group", map[string]any{
-		"group": rollReq.GroupName, "changed": changedTriggerKeys(ctx, state.Triggers, plan.Triggers),
+		"group": rollReq.GroupName, "changed": changed,
 	})
 	result, err := r.engine.Roll(ctx, rollReq)
 	if err != nil {

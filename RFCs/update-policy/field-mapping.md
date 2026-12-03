@@ -35,7 +35,8 @@ Let D be the group's desired capacity read with `DescribeAutoScalingGroups` at a
 | PauseTime (no signals) | `InstanceWarmup = seconds(PauseTime)`; default `PT0S` sends 0 | Close: CloudFormation pauses per batch, warmup counts per instance |
 | SuspendProcesses | `SuspendProcesses(list - {Launch, Terminate, InstanceRefresh} - already suspended)` before the refresh, `ResumeProcesses(the same set)` afterwards on every path, on a context detached from cancellation | Kept. Stripping `InstanceRefresh` matters: CDK's default list includes it, and suspending it would stall the refresh |
 | (rollback) | `AutoRollback = true` with `DesiredConfiguration` (mode B); `false` in mode A | Matches a CloudFormation rollback in outcome |
-| (protection, standby, matching) | `ScaleInProtectedInstances = Refresh`, `StandbyInstances = Ignore`, `SkipMatching = true` | [reading]: CloudFormation's rolling update ignores scale-in protection and replaces only instances that do not match |
+| (protection, standby) | `ScaleInProtectedInstances = Refresh`, `StandbyInstances = Ignore` | [reading]: CloudFormation's rolling update ignores scale-in protection |
+| (matching) | `SkipMatching = true` only when `launch_template` is the sole changed trigger key; any other changed key (`vpc_zone_identifier`, `placement_group`, `launch_configuration_name`, or a key the bridge adds later) sends `SkipMatching = false` | Skip matching compares only the launch template and instance types [cited], so with it a subnet or placement-group change would replace nothing. CloudFormation replaces the instances in that case |
 | WaitOnResourceSignals, MinSuccessfulInstancesPercent | Not in v1 (RFC 009 §7) | Refused by the synthesis backend |
 | MinActiveInstancesPercent | Not in v1 (RFC 009 §7) | Refused by the synthesis backend |
 

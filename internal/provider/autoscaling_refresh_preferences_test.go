@@ -93,6 +93,36 @@ func TestTranslateRollingUpdateEmptyGroup(t *testing.T) {
 	}
 }
 
+func TestTranslateRollingUpdateReplaceMatching(t *testing.T) {
+	t.Parallel()
+	prefs, _ := translateRollingUpdate(4, rollingUpdateSpec{MaxBatchSize: 1, ReplaceMatching: true})
+	if prefs.SkipMatching == nil || *prefs.SkipMatching {
+		t.Errorf("SkipMatching = %v, want an explicit false so instances matching the template are replaced too", prefs.SkipMatching)
+	}
+}
+
+func TestSkipMatchingSeesTriggers(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		changed []string
+		want    bool
+	}{
+		{changed: []string{"launch_template"}, want: true},
+		{changed: nil, want: true},
+		{changed: []string{"vpc_zone_identifier"}, want: false},
+		{changed: []string{"placement_group"}, want: false},
+		{changed: []string{"launch_template", "vpc_zone_identifier"}, want: false},
+		// Skip matching is not relied on for launch configurations.
+		{changed: []string{"launch_configuration_name"}, want: false},
+		{changed: []string{"something_the_bridge_adds_later"}, want: false},
+	}
+	for _, tc := range cases {
+		if got := skipMatchingSeesTriggers(tc.changed); got != tc.want {
+			t.Errorf("skipMatchingSeesTriggers(%v) = %v, want %v", tc.changed, got, tc.want)
+		}
+	}
+}
+
 func TestProcessesToSuspend(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

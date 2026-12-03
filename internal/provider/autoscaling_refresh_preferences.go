@@ -47,6 +47,26 @@ type rollingUpdateSpec struct {
 	MinInstancesInService int64
 	PauseTime             time.Duration
 	SuspendProcesses      []string
+	// ReplaceMatching turns skip matching off, for a roll that skip matching
+	// cannot see (see skipMatchingSeesTriggers).
+	ReplaceMatching bool
+}
+
+// asgSkipMatchingTriggers are the trigger keys skip matching can judge: it
+// compares only the launch template and instance types, so a subnet or
+// placement group change would replace nothing.
+var asgSkipMatchingTriggers = map[string]bool{"launch_template": true}
+
+// skipMatchingSeesTriggers reports whether skip matching would still replace
+// every instance a change of these trigger keys makes stale. Unknown keys count
+// as unseen, so the roll errs towards replacing, as CloudFormation does.
+func skipMatchingSeesTriggers(changed []string) bool {
+	for _, k := range changed {
+		if !asgSkipMatchingTriggers[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // translateRollingUpdate maps a RollingUpdate onto refresh preferences against
@@ -74,7 +94,7 @@ func translateRollingUpdate(desired int32, spec rollingUpdateSpec) (prefs *astyp
 	prefs = &astypes.RefreshPreferences{
 		MinHealthyPercentage:      aws.Int32(int32(minHealthy)),
 		InstanceWarmup:            aws.Int32(int32(spec.PauseTime / time.Second)),
-		SkipMatching:              aws.Bool(true),
+		SkipMatching:              aws.Bool(!spec.ReplaceMatching),
 		ScaleInProtectedInstances: astypes.ScaleInProtectedInstancesRefresh,
 		StandbyInstances:          astypes.StandbyInstancesIgnore,
 	}
