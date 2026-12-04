@@ -750,24 +750,37 @@ func TestAccAutoscalingUpdatePolicy_scaleInProtected(t *testing.T) {
 }
 
 // testAccCheckInstancesProtected asserts every instance in the group is
-// protected from scale in, so the refresh has protection to override.
+// protected from scale in, so the refresh has protection to override. On
+// 2026-12-04 DescribeAutoScalingGroups reported a just-launched instance of a
+// group created with NewInstancesProtectedFromScaleIn unprotected, then
+// protected with no SetInstanceProtection call, so this polls for up to 5 min.
 func testAccCheckInstancesProtected(t *testing.T, name string) rtresource.TestCheckFunc {
 	return func(_ *rtterraform.State) error {
-		out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
-			AutoScalingGroupNames: []string{name},
-		})
-		if err != nil {
-			return err
-		}
-		if len(out.AutoScalingGroups) != 1 || len(out.AutoScalingGroups[0].Instances) == 0 {
-			return fmt.Errorf("group %s has no instances", name)
-		}
-		for _, i := range out.AutoScalingGroups[0].Instances {
-			if !aws.ToBool(i.ProtectedFromScaleIn) {
-				return fmt.Errorf("group %s: instance %s is not protected from scale in", name, aws.ToString(i.InstanceId))
+		var unprotected []string
+		for end := time.Now().Add(5 * time.Minute); ; time.Sleep(10 * time.Second) {
+			out, err := testAccASGClient(t).DescribeAutoScalingGroups(context.Background(), &autoscaling.DescribeAutoScalingGroupsInput{
+				AutoScalingGroupNames: []string{name},
+			})
+			if err != nil {
+				return err
+			}
+			if len(out.AutoScalingGroups) != 1 || len(out.AutoScalingGroups[0].Instances) == 0 {
+				return fmt.Errorf("group %s has no instances", name)
+			}
+			unprotected = nil
+			for _, i := range out.AutoScalingGroups[0].Instances {
+				if !aws.ToBool(i.ProtectedFromScaleIn) {
+					unprotected = append(unprotected, fmt.Sprintf("%s (%s)", aws.ToString(i.InstanceId), i.LifecycleState))
+				}
+			}
+			if len(unprotected) == 0 {
+				return nil
+			}
+			t.Logf("group %s: not yet protected from scale in: %v", name, unprotected)
+			if time.Now().After(end) {
+				return fmt.Errorf("group %s: instances not protected from scale in after 5 min: %v", name, unprotected)
 			}
 		}
-		return nil
 	}
 }
 
