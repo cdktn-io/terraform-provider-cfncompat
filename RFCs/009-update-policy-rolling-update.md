@@ -193,11 +193,11 @@ permissions `ec2:RunInstances`, `ec2:CreateTags` and `iam:PassRole` for an insta
 
 - (6) is answered for the Cloud Control handler, through a hand-built `UpdateResource` patch: a
   group update that switches the template starts no refresh, so mode A cannot roll twice there.
-  awscc's own update path was not exercised.
-- One manual Cloud Control `UpdateResource` on one group (2026-12-03) failed on the
-  `SuspendedProcesses` the handler reads back and succeeded once the patch removed it. Not yet
-  reproduced through awscc, not yet reported to AWS; if it holds, awscc group updates would fail
-  (results file §3.1).
+  awscc's own group update fails in that handler before anything changes (next item).
+- awscc 1.111.0 cannot update an Auto Scaling group in place (probed 2026-12-04, `max_size` and
+  `cooldown`): the Cloud Control handler refuses the `SuspendedProcesses` it reads back, whatever
+  the client sends, and succeeds only when the patch removes it, which awscc cannot do. Create and
+  delete work. Not reported to AWS yet (results file §3.1).
 - Remaining [reading] items: CloudFormation's own behaviour where marked, and fidelity of batch sizes.
 - A rollback reverts only the parts carried in `DesiredConfiguration`. Other properties the group
   resource changed in the same apply (subnets, sizes) stay changed, unlike a CloudFormation rollback.

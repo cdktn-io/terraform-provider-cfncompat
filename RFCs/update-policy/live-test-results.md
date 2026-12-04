@@ -57,14 +57,25 @@ The results above predate these assertion changes, so they do not cover them:
 
 ## 3. AWS behaviour that differs from the design
 
-1. **The Cloud Control Auto Scaling group handler refused one update carrying `SuspendedProcesses`.**
-   Observed once, on 2026-12-03, with the AWS CLI calling Cloud Control `UpdateResource` on one empty
-   group: a `MaxSize` patch failed with `Setting SuspendedProcesses is currently not available`
-   (`InvalidRequest`), and the same patch with `{"op":"remove","path":"/SuspendedProcesses"}`
-   succeeded. The handler's read model returned `SuspendedProcesses: []`. The output was not captured,
-   no committed test runs an awscc group update, the behaviour has not been reproduced through awscc
-   (1.111.0 does not model `SuspendedProcesses`), and it has not been reported to AWS. If it holds,
-   awscc updates of a group would fail at apply; treat that as a precaution pending reproduction.
+1. **awscc cannot update an Auto Scaling group: the Cloud Control handler refuses the read-back
+   `SuspendedProcesses`.** Probed by hand on 2026-12-04 (us-east-1, one empty group, desired 0,
+   awscc 1.111.0 on Terraform 1.17.0 and OpenTofu 1.13.2; not a committed test):
+   - `terraform apply` changing only `max_size` failed with `StatusMessage: Setting SuspendedProcesses
+     is currently not available.. ErrorCode: InvalidRequest`. awscc's PatchDocument was
+     `[{"op":"replace","path":"/MaxSize","value":"2"}]`. Changing only `cooldown` failed the same way;
+     so did the `max_size` change on OpenTofu.
+   - The AWS CLI sending that same patch to `UpdateResource` failed identically. Adding
+     `{"op":"remove","path":"/SuspendedProcesses"}` made it succeed.
+     `autoscaling update-auto-scaling-group --max-size` succeeded.
+   - `GetResource` returns `SuspendedProcesses: []`, although the type's published schema has no
+     such property. The failing requests' `ResourceModel` (the read model with the patch applied)
+     carried it; the successful one did not.
+   - awscc builds its patch by diffing prior state against the plan, and its schema has no
+     `suspended_processes`, so it cannot send or remove the property.
+
+   The fault is in the AWS handler (or the model Cloud Control patches), not in awscc: any client
+   sending a minimal patch is refused. Create and delete work. Not tested: other regions or accounts,
+   groups with instances, or a non-empty suspended-process list. Not reported to AWS yet.
 2. **Template and subnet patches through that handler needed read-back fields dropped.** While the
    tests were developed, a hand-built patch changing `/LaunchTemplate/Version` failed with `Valid
    requests must contain either launchTemplateId or LaunchTemplateName` (the read model carries both)
@@ -99,8 +110,8 @@ The results above predate these assertion changes, so they do not cover them:
 
 - **Does a Cloud Control group update start a refresh?** No, for the Cloud Control handler. Test (6)
   switched the template from version 1 to 2 with a hand-built `UpdateResource` patch;
-  `DescribeInstanceRefreshes` listed none afterwards. awscc's own update path was not exercised, so
-  this answers the question for the handler, not for awscc.
+  `DescribeInstanceRefreshes` listed none afterwards. awscc's own update of a group fails in that
+  handler before anything changes (§3.1), so awscc cannot switch the template at all.
 - **What version does `DescribeAutoScalingGroups` report on a group awscc created?** The number awscc
   sent, as a string (`"1"`; asserted), with both `LaunchTemplateId` and `LaunchTemplateName` filled in
   (observed in the test log, not asserted). A numbered version is what `AutoRollback` needs, so

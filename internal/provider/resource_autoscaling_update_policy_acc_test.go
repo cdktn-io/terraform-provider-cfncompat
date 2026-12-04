@@ -181,8 +181,8 @@ func testAccASGClient(t *testing.T) *autoscaling.Client {
 }
 
 // testAccCloudControlUpdateGroup sends a hand-built Cloud Control UpdateResource
-// patch, not awscc's. It removes the read-back SuspendedProcesses, which one manual
-// UpdateResource on 2026-12-03 needed; that is not reproduced through awscc.
+// patch, not awscc's. It removes the read-back SuspendedProcesses: the handler refuses
+// any update whose patched model still carries it (awscc group updates fail on it).
 func testAccCloudControlUpdateGroup(t *testing.T, name string, ops []map[string]any) error {
 	ctx := context.Background()
 	client := cloudcontrol.NewFromConfig(testAccAWSConfig(t))
