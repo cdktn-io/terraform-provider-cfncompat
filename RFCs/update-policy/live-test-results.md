@@ -6,8 +6,10 @@ showed on real AWS, and where AWS behaved differently from the design.
 
 ## 1. Setup
 
-- Run: 2026-12-03, us-east-1, default VPC, t4g.nano/t4g.micro instances, one test at a time
-  (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1 go test -count=1 -timeout 3h -run <name> ./internal/provider/`).
+- Runs: 2026-12-03 (all nine) and 2026-12-04 (re-run of five, see below), us-east-1, default VPC,
+  t4g.nano/t4g.micro instances, one test at a time
+  (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1 go test -count=1 -timeout 3h -run <name> ./internal/provider/`;
+  the re-run used `-timeout 90m -run '^TestAccAutoscalingUpdatePolicy_<name>$'`).
 - Tools: Go 1.25.8, Terraform 1.17.0, hashicorp/awscc 1.111.0, hashicorp/aws 6.74.0.
 - The provider under test is this checkout, served in-process by `testAccProtoV6ProviderFactories`
   (`providerserver.NewProtocol6WithError(New("test")())`); only awscc and aws come from the registry
@@ -21,39 +23,46 @@ showed on real AWS, and where AWS behaved differently from the design.
 
 Durations include create and destroy; Auto Scaling group deletion dominates. Terraform 1.17.0.
 "Asserted" lists what the test checks as it stands now; anything else is labelled "observed in
-logs, not asserted". Assertions marked *(new)* were added after the run and have not run on AWS yet.
+logs, not asserted". Assertions marked *(new)* were added after the 2026-12-03 run and passed on the
+2026-12-04 re-run; for those five tests the duration is the re-run's, the 2026-12-03 one in brackets.
 
 | Test | Result | Duration | Asserted | Observed in logs, not asserted |
 |---|---|---|---|---|
-| (1) `rollsOnTemplateChange` | pass | 21 min | No refresh on create; group on version 1; after the change `last_status = Successful`, exactly one refresh, group on version 2; next plan empty. *(new)* The refresh's preferences: `MinHealthyPercentage` 50, `MaxHealthyPercentage` absent, `SkipMatching` true, `AutoRollback` true, `InstanceWarmup` 30, `ScaleInProtectedInstances` `Refresh`, `StandbyInstances` `Ignore`; desired configuration is the test's template id at version 2 | |
-| (2) `autoRollback` | pass | 8 min | Apply fails with "failed and was rolled back" (only a `RollbackSuccessful` refresh produces it); change stays planned; after reverting the config the group is on version 1 and the newest refresh is still the `RollbackSuccessful` one, so nothing rolled. *(new)* The alarm breacher fails the test if the refresh ends before any breach was reported | That the alarm breach, not something else, failed the refresh (the status reason is not matched) |
+| (1) `rollsOnTemplateChange` | pass | 14 min (21) | No refresh on create; group on version 1; after the change `last_status = Successful`, exactly one refresh, group on version 2; next plan empty. *(new)* The refresh's preferences: `MinHealthyPercentage` 50, `MaxHealthyPercentage` absent, `SkipMatching` true, `AutoRollback` true, `InstanceWarmup` 30, `ScaleInProtectedInstances` `Refresh`, `StandbyInstances` `Ignore`; desired configuration is the test's template id at version 2 | |
+| (2) `autoRollback` | pass | 9 min (8) | Apply fails with "failed and was rolled back" (only a `RollbackSuccessful` refresh produces it); change stays planned; after reverting the config the group is on version 1 and the newest refresh is still the `RollbackSuccessful` one, so nothing rolled. *(new)* The alarm breacher fails the test if the refresh ends before any breach was reported | That the alarm breach, not something else, failed the refresh (the status reason is not matched) |
 | (3) `timeoutRollsBack` | pass | 12 min | Apply fails with "timeout of 2m0s was reached ... so it was rolled back", which the provider reports only once the rollback reaches `RollbackSuccessful` inside its 10-minute grace period; change stays planned; group on version 1; newest refresh `RollbackSuccessful` | |
 | (4) `suspendProcesses` | pass | 6 min | `last_status = Successful`; no process suspended after the apply | Which processes were suspended during the refresh (CDK's list without `InstanceRefresh`, HealthCheck included): seen in the provider's debug log during the run |
-| (5) `scaleInProtected` | pass | 12 min | `last_status = Successful`; group on version 2; none of the starting instances is left, and each was terminated by an activity whose cause names an instance refresh. *(new)* Every starting instance has `ProtectedFromScaleIn` true | |
+| (5) `scaleInProtected` | pass, second attempt | 12 min (12) | `last_status = Successful`; group on version 2; none of the starting instances is left, and each was terminated by an activity whose cause names an instance refresh. *(new)* Every starting instance has `ProtectedFromScaleIn` true, polled for up to 5 min | |
 | (6) `cloudControlStartsNoRefresh` | pass | 6 min | Group on version 1 after create and after the awscc template change (awscc does not re-read `latest_version_number`, plan not empty); after a hand-built Cloud Control `UpdateResource` patch setting version 2, the group is on version 2 and has no refresh | |
-| `unlaunchableTemplateRefused` | pass | 8 min | Apply fails with "does not match the architecture"; change stays planned. *(new)* After returning to the original config: no refresh, no process suspended, group on version 1 | |
+| `unlaunchableTemplateRefused` | pass | 7 min (8) | Apply fails with "does not match the architecture"; change stays planned. *(new)* After returning to the original config: no refresh, no process suspended, group on version 1 | |
 | `emptyGroupSavesTemplate` | pass | 4 min | Desired 0: `last_status = Skipped`, no `last_instance_refresh_id`, no refresh, group on version 2; next plan empty | |
-| `subnetChangeReplaces` | pass | 12 min | `last_status = Successful`, one refresh, group still on version 1, both starting instances replaced by the refresh; next plan empty. *(new)* The refresh has `SkipMatching` false | |
+| `subnetChangeReplaces` | pass | 12 min (12) | `last_status = Successful`, one refresh, group still on version 1, both starting instances replaced by the refresh; next plan empty. *(new)* The refresh has `SkipMatching` false | |
 
-In the run, `unlaunchableTemplateRefused` did not check suspended processes at all: the check sat on a
-`PlanOnly` step, where terraform-plugin-testing never runs `Check`. It now runs on the next apply step.
+In the 2026-12-03 run, `unlaunchableTemplateRefused` did not check suspended processes at all: the
+check sat on a `PlanOnly` step, where terraform-plugin-testing never runs `Check`. It now runs on the
+next apply step, and did on 2026-12-04.
 
 OpenTofu 1.13.2, run as two batches of one `go test` each: tests (1), (2), (3), (4), (5), (6) and
 `emptyGroupSavesTemplate` pass (13, 10, 12, 7, 12, 6 and 5 min). `unlaunchableTemplateRefused` and
 `subnetChangeReplaces` ran on Terraform only, and the nine were never run as one batch.
 
-### Changed after the run, not yet re-run on AWS
+### Re-run on 2026-12-04 (Terraform 1.17.0)
 
-The results above predate these assertion changes, so they do not cover them:
+The five tests whose assertions changed after the 2026-12-03 run were re-run on Terraform, one
+`go test` invocation each, and pass: (1) `rollsOnTemplateChange` 14 min, (2) `autoRollback` 9 min,
+(5) `scaleInProtected` 12 min, `unlaunchableTemplateRefused` 7 min, `subnetChangeReplaces` 12 min.
+They were not re-run on OpenTofu.
 
-- (1) `rollsOnTemplateChange`: refresh preferences and desired configuration (about 21 min).
-- (2) `autoRollback`: the alarm breacher runs off the test goroutine safely and can now fail the
-  test (about 8 min).
-- (5) `scaleInProtected`: starting instances protected from scale in (about 12 min).
-- `unlaunchableTemplateRefused`: no refresh, no suspended process, version 1, moved to an apply
-  step so they run (about 8 min).
-- `subnetChangeReplaces`: `SkipMatching` false; only the error wording of the replacement check
-  changed besides (about 12 min).
+- (1): AWS reports no `MaxHealthyPercentage` on the refresh when the provider sends none, as the
+  assertion assumes.
+- (5) failed on its first attempt (16 min including a stuck destroy): right after create,
+  `DescribeAutoScalingGroups` reported one of the two new instances with `ProtectedFromScaleIn`
+  false. Minutes later both read true. CloudTrail shows the group created with
+  `NewInstancesProtectedFromScaleIn: true` and no `SetInstanceProtection` call in between, so the
+  flag was set from launch and only reported late. The check now polls for up to 5 minutes; on the
+  passing attempt both instances read protected on the first poll. The failed step also skipped the
+  step that lifts the protection, so destroy waited on the protected instances (§3 item 7) until
+  the protection was lifted by hand.
 
 ## 3. AWS behaviour that differs from the design
 
@@ -93,8 +102,8 @@ The results above predate these assertion changes, so they do not cover them:
 4. **`StartInstanceRefresh` validates the desired configuration.** A template whose AMI architecture
    does not match the instance type is refused with a `ValidationError` before anything is replaced,
    so no rollback is involved: the apply fails and the change stays planned (asserted by
-   `unlaunchableTemplateRefused`). That no refresh exists and the suspended processes are resumed
-   afterwards is asserted since, but not yet re-run on AWS.
+   `unlaunchableTemplateRefused`, which since 2026-12-04 also asserts that no refresh exists and no
+   process is left suspended afterwards).
 5. **A launch failure fails the refresh only after an hour.** With `AutoRollback`, "the instance
    refresh attempts to complete all replacements for one hour before it fails and rolls back"
    [cited, instance-refresh-rollback]. Test (2) therefore fails the refresh with a CloudWatch alarm,
@@ -119,4 +128,4 @@ The results above predate these assertion changes, so they do not cover them:
 - **Empty group:** with desired capacity 0, `UpdateAutoScalingGroup` saves the pinned version and
   no refresh is started.
 - **Subnet-only change:** `SkipMatching = false` replaces every instance; the group keeps its
-  template version (the `SkipMatching` check is new and not yet re-run on AWS).
+  template version (the `SkipMatching` check passed on 2026-12-04).

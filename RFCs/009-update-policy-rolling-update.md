@@ -2,7 +2,7 @@
 
 |  |  |
 |---|---|
-| **Status:** | Implemented (v1). Verified on AWS 2026-12-03 (us-east-1, Terraform 1.17.0, awscc 1.111.0): all nine real-AWS acceptance tests pass, seven of them also on OpenTofu 1.13.2; assertions added to five tests since then await a re-run ([results](update-policy/live-test-results.md)) |
+| **Status:** | Implemented (v1). Verified on AWS 2026-12-03 (us-east-1, Terraform 1.17.0, awscc 1.111.0): all nine real-AWS acceptance tests pass, seven of them also on OpenTofu 1.13.2; the five tests given more assertions since passed again on 2026-12-04 (Terraform only) ([results](update-policy/live-test-results.md)) |
 | **Companion:** | `005-custom-resource-polyfill.md` (lenient Configure, narrow AWS interfaces, Read no-op), `006-pseudo-parameter-polyfill.md`, `007-dynamic-reference-polyfill.md` (endpoint-override precedent) |
 | **Details:** | [`update-policy/field-mapping.md`](update-policy/field-mapping.md): translation maths, defaults, validators, edge cases; [`update-policy/live-test-results.md`](update-policy/live-test-results.md): what AWS did |
 | **Depends on (later):** | RFC 008, the cfn-signal design, for every signal-dependent field (§7) |
@@ -187,7 +187,7 @@ permissions `ec2:RunInstances`, `ec2:CreateTags` and `iam:PassRole` for an insta
   rollback, standing in for Ctrl-C; (4) CDK's default `SuspendProcesses` does not stall the refresh;
   (5) protected instances are replaced; (6) a hand-built Cloud Control template switch starts no
   refresh; plus a refused template, the empty group and a subnet-only change. All pass (see the
-  results file, which lists the assertions added since that run).
+  results file; the five tests given more assertions after the first run passed again on 2026-12-04).
 
 ## 11. Open items
 
