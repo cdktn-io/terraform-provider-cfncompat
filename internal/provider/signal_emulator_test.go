@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	rtresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	rtterraform "github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 // The signal emulator test drives the S3 wire path: a versioned bucket, a
@@ -301,4 +305,172 @@ func lastLine(s string) string {
 		return s[i+1:]
 	}
 	return s
+}
+
+// testAccEmulatorProvider points the provider's S3 client at the emulator
+// with its static keys; insecure skips verifying the emulator's own CA.
+func testAccEmulatorProvider(em emulator, bucket string) string {
+	creds, _ := em.cfg.Credentials.Retrieve(context.Background())
+	return fmt.Sprintf(`
+provider "cfncompat" {
+  region                  = "us-east-1"
+  access_key              = %q
+  secret_key              = %q
+  insecure                = true
+  skip_metadata_api_check = true
+  signal_bucket           = %q
+  endpoints = { s3 = %q }
+}
+`, creds.AccessKeyID, creds.SecretAccessKey, bucket, em.endpoint)
+}
+
+// TestAccEmulatorWaitCondition runs both resources through the real Terraform
+// or OpenTofu CLI against the emulator: create, signals, an in-place update
+// of the policy, an empty re-plan, and a destroy that purges the key.
+func TestAccEmulatorWaitCondition(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("set TF_ACC=1 and CFNCOMPAT_TEST_EMULATOR=1 to run the CLI test against the emulator")
+	}
+	em := startEmulatorContainer(t, true)
+	ctx := context.Background()
+	s3c := s3.NewFromConfig(em.cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(em.endpoint)
+		o.UsePathStyle = true
+	})
+	const bucket = "rfc008-cli"
+	if _, err := s3c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if _, err := s3c.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: aws.String(bucket),
+		VersioningConfiguration: &s3types.VersioningConfiguration{Status: s3types.BucketVersioningStatusEnabled}}); err != nil {
+		t.Fatalf("PutBucketVersioning: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(em.caPEM)
+	sender := rawSignalSender{client: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}}
+
+	handle := testAccEmulatorProvider(em, bucket) + `
+resource "cfncompat_wait_condition_handle" "h" {
+  key_prefix = "CliStack/"
+}
+`
+	wait := func(count, timeout int) string {
+		return handle + fmt.Sprintf(`
+resource "cfncompat_wait_condition" "w" {
+  handle_id         = cfncompat_wait_condition_handle.h.id
+  handle_expires_at = cfncompat_wait_condition_handle.h.expires_at
+  signal_count      = %d
+  timeout           = %d
+}
+
+output "data" {
+  value = cfncompat_wait_condition.w.data
+}
+`, count, timeout)
+	}
+	var url string
+	rtresource.Test(t, rtresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*rtterraform.State) error {
+			out, err := s3c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(bucket)})
+			if err != nil {
+				return err
+			}
+			if n := len(out.Versions) + len(out.DeleteMarkers); n != 0 {
+				return fmt.Errorf("%d versions or delete markers left in the bucket after destroy", n)
+			}
+			return nil
+		},
+		Steps: []rtresource.TestStep{
+			{
+				Config: handle,
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					rtresource.TestCheckResourceAttr("cfncompat_wait_condition_handle.h", "bucket", bucket),
+					rtresource.TestMatchResourceAttr("cfncompat_wait_condition_handle.h", "key", regexp.MustCompile(`^CliStack/cfncompat/signals/[0-9a-f-]{36}$`)),
+					func(s *rtterraform.State) error {
+						a := s.RootModule().Resources["cfncompat_wait_condition_handle.h"].Primary.Attributes
+						url = a["url"]
+						return nil
+					},
+				),
+			},
+			{
+				PreConfig: func() {
+					for _, args := range [][]string{{"-i", "one", "-d", "1"}, {"-i", "two", "-d", "2"}} {
+						if _, err := sender.send(url, args...); err != nil {
+							t.Fatal(err)
+						}
+					}
+				},
+				Config: wait(2, 60),
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					rtresource.TestCheckOutput("data", `{"one":"1","two":"2"}`),
+					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.w", "success_count", "2"),
+				),
+			},
+			{
+				Config: wait(3, 600),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("cfncompat_wait_condition.w", plancheck.ResourceActionUpdate),
+				}},
+				Check: rtresource.ComposeAggregateTestCheckFunc(
+					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.w", "signal_count", "3"),
+					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.w", "success_count", "2"),
+				),
+			},
+			{Config: wait(3, 600), PlanOnly: true},
+		},
+	})
+}
+
+// TestAccWaitConditionValidation checks plan-time validation through the CLI.
+// Static fake keys keep Configure from resolving any real credentials.
+func TestAccWaitConditionValidation(t *testing.T) {
+	provider := `
+provider "cfncompat" {
+  region                  = "us-east-1"
+  access_key              = "AKIAFAKEFAKEFAKEFAKE"
+  secret_key              = "fake"
+  skip_metadata_api_check = true
+}
+`
+	wait := func(body string) string {
+		return provider + `
+resource "cfncompat_wait_condition" "w" {
+  handle_id         = "bucket/Stack/cfncompat/signals/u"
+  handle_expires_at = "2030-01-01T00:00:00Z"
+` + body + "\n}\n"
+	}
+	steps := []rtresource.TestStep{
+		{Config: wait("timeout = 43201"), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)timeout\s+must\s+be\s+between\s+1\s+and\s+43200`)},
+		{Config: wait("timeout = 0"), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)timeout\s+must\s+be\s+between\s+1\s+and\s+43200`)},
+		{Config: wait("signal_count = 0"), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)signal_count\s+must\s+be\s+at\s+least\s+1`)},
+		{Config: wait(`target = {
+  type = "AWS::AutoScaling::AutoScalingGroup"
+  id = "g"
+  min_successful_instances_percent = 101
+}`), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)between\s+0\s+and\s+100`)},
+		{Config: wait(`target = {
+  type = "AWS::EC2::Instance"
+  id = "i-1"
+  min_successful_instances_percent = 50
+}`), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)applies\s+only\s+to\s+an\s+AWS::AutoScaling::AutoScalingGroup`)},
+		{Config: wait(`target = {
+  type = "AWS::EC2::Volume"
+  id = "v"
+}`), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)target.type\s+must\s+be\s+one\s+of`)},
+		{Config: provider + `
+resource "cfncompat_wait_condition" "w" {
+  handle_id         = "just-a-uuid"
+  handle_expires_at = "soon"
+}
+`, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)not\s+a\s+cfncompat_wait_condition_handle\s+id.*RFC\s+3339`)},
+		{Config: provider + `
+resource "cfncompat_wait_condition_handle" "h" {
+  bucket     = "b"
+  expires_in = 604801
+}
+`, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)expires_in\s+must\s+be\s+between\s+1\s+and\s+604800`)},
+	}
+	rtresource.Test(t, rtresource.TestCase{ProtoV6ProviderFactories: testAccProtoV6ProviderFactories, Steps: steps})
 }
