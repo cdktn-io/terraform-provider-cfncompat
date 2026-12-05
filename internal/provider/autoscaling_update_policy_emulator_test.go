@@ -240,15 +240,25 @@ func TestEmulatorAutoscalingUpdatePolicyPlumbing(t *testing.T) {
 		if s := out.InstanceRefreshes[0].Status; s == astypes.InstanceRefreshStatusCancelling || s == astypes.InstanceRefreshStatusCancelled {
 			t.Errorf("the other refresh was cancelled (status %s)", s)
 		}
-		// Let it finish so the next subtest starts clean.
+		// Let it finish so the next subtest starts clean; a refresh still
+		// active here would make that subtest fail for the wrong reason.
+		settled := false
+		var last astypes.InstanceRefreshStatus
 		for range 300 {
 			out, derr = asg.DescribeInstanceRefreshes(ctx, &autoscaling.DescribeInstanceRefreshesInput{
 				AutoScalingGroupName: aws.String(req.GroupName), InstanceRefreshIds: []string{otherID},
 			})
-			if derr == nil && asgRefreshTerminal(out.InstanceRefreshes[0].Status) {
-				break
+			if derr == nil && len(out.InstanceRefreshes) == 1 {
+				last = out.InstanceRefreshes[0].Status
+				if asgRefreshTerminal(last) {
+					settled = true
+					break
+				}
 			}
 			time.Sleep(200 * time.Millisecond)
+		}
+		if !settled {
+			t.Fatalf("refresh %s did not reach a terminal status within 60s (last status %q, last error %v)", otherID, last, derr)
 		}
 	})
 
