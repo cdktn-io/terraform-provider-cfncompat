@@ -32,17 +32,26 @@ import (
 // percentages, batch sizing or real rollback. The image is maintainer-local
 // and not distributed; without it the test skips.
 const (
-	emulatorImage     = "aws-emulator:1.0.1029"
-	emulatorHomePort  = "9297"
-	emulatorStateBase = "/home/emulator/.aws/emulator/" + emulatorHomePort + "/"
+	emulatorImage    = "aws-emulator:1.0.1029"
+	emulatorHomePort = "9297"
 )
 
 type emulator struct {
 	endpoint string
 	cfg      aws.Config
+	name     string // container name
+	caPEM    []byte
 }
 
 func startEmulator(t *testing.T) emulator {
+	t.Helper()
+	return startEmulatorContainer(t, false)
+}
+
+// startEmulatorContainer with samePort listens inside the container on the
+// host port too, so a container sharing its network reaches the same URL
+// (SigV4 signs the host and port).
+func startEmulatorContainer(t *testing.T, samePort bool) emulator {
 	t.Helper()
 	if os.Getenv("CFNCOMPAT_TEST_EMULATOR") != "1" {
 		t.Skip("set CFNCOMPAT_TEST_EMULATOR=1 (needs Docker and the local " + emulatorImage + " image) to run the emulator plumbing test")
@@ -58,9 +67,16 @@ func startEmulator(t *testing.T) emulator {
 	port := l.Addr().(*net.TCPAddr).Port //nolint:forcetypeassert // a TCP listener always has a TCP address
 	_ = l.Close()
 
-	name := fmt.Sprintf("rfc009-emu-%d", time.Now().UnixNano())
-	out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name, "-e", "EMULATOR_TELEMETRY=off",
-		"-p", fmt.Sprintf("127.0.0.1:%d:%s", port, emulatorHomePort), emulatorImage).CombinedOutput()
+	innerPort := emulatorHomePort
+	args := []string{"run", "-d", "--rm", "-e", "EMULATOR_TELEMETRY=off"}
+	if samePort {
+		innerPort = fmt.Sprint(port)
+		args = append(args, "-e", "EMULATOR_DATA_PORT="+innerPort)
+	}
+	stateBase := "/home/emulator/.aws/emulator/" + innerPort + "/"
+	name := fmt.Sprintf("cfncompat-emu-%d", time.Now().UnixNano())
+	args = append(args, "--name", name, "-p", fmt.Sprintf("127.0.0.1:%d:%s", port, innerPort), emulatorImage)
+	out, err := exec.Command("docker", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("docker run: %v: %s", err, out)
 	}
@@ -70,8 +86,8 @@ func startEmulator(t *testing.T) emulator {
 	var ca []byte
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		if err := exec.Command("docker", "cp", name+":"+emulatorStateBase+"ca.pem", dir+"/ca.pem").Run(); err == nil {
-			if err := exec.Command("docker", "cp", name+":"+emulatorStateBase+"emulator_credentials", dir+"/creds").Run(); err == nil {
+		if err := exec.Command("docker", "cp", name+":"+stateBase+"ca.pem", dir+"/ca.pem").Run(); err == nil {
+			if err := exec.Command("docker", "cp", name+":"+stateBase+"emulator_credentials", dir+"/creds").Run(); err == nil {
 				ca, _ = os.ReadFile(dir + "/ca.pem")
 				break
 			}
@@ -107,7 +123,7 @@ func startEmulator(t *testing.T) emulator {
 		time.Sleep(250 * time.Millisecond)
 	}
 
-	return emulator{endpoint: endpoint, cfg: aws.Config{
+	return emulator{endpoint: endpoint, name: name, caPEM: ca, cfg: aws.Config{
 		Region:      "us-east-1",
 		Credentials: credentials.NewStaticCredentialsProvider(keyID, secret, ""),
 		HTTPClient:  client,
