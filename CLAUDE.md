@@ -49,7 +49,7 @@ CFNCOMPAT_TEST_LAMBDA_ARN=...       # TestAccCustomResource: a deployed CFN cust
 CFNCOMPAT_TEST_RESPONSE_BUCKET=...  # TestAccCustomResource: the bucket its pre-signed ResponseURL points at
 ```
 
-Credentials come from the environment as usual (e.g. `aws-vault exec`). `CFNCOMPAT_TEST_EMULATOR=1` runs the update policy's emulator plumbing test (Docker and the `aws-emulator:1.0.1029` image, which is maintainer-local and not distributed, so the test skips elsewhere; wire shape and polling only, no AWS), and the signal emulator tests; `CFNCOMPAT_TEST_CFN_BOOTSTRAP=<path to aws-cfn-bootstrap-py3-latest.tar.gz>` makes those send signals with the real `cfn-signal` in a `python:3.13-slim` container (otherwise the same bytes are sent from Go), and `TF_ACC=1` adds a Terraform/OpenTofu CLI run against the emulator. The terratest end-to-end suite under `integ/` has its own gate, `CFNCOMPAT_E2E_AWS=1`.
+Credentials come from the environment as usual (e.g. `aws-vault exec`). `CFNCOMPAT_TEST_EMULATOR=1` runs the update policy's emulator plumbing test (Docker and the `aws-emulator:1.0.1029` image, which is maintainer-local and not distributed, so the test skips elsewhere; wire shape and polling only, no AWS), and the signal emulator tests; `CFNCOMPAT_TEST_CFN_BOOTSTRAP=<path to aws-cfn-bootstrap-py3-latest.tar.gz>` makes `TestEmulatorWaitConditionSignals` send its signals with the real `cfn-signal` in a `python:3.13-slim` container (otherwise the same bytes are sent from Go), and `TF_ACC=1` adds a Terraform/OpenTofu CLI run against the emulator (`TestAccEmulatorWaitCondition`), whose signals always come from Go, never from the real `cfn-signal`. The terratest end-to-end suite under `integ/` has its own gate, `CFNCOMPAT_E2E_AWS=1`.
 
 Run a single test:
 
@@ -62,7 +62,7 @@ TF_ACC=1 go test -v -run TestAccName ./internal/provider/   # acceptance test
 
 ## Conventions
 
-- `terraform-plugin-framework-validators` is deliberately not a dependency: schema validators are hand-rolled (`pseudoParametersStackNameValidator`, `stringNotEmptyValidator`, `stringOneOfValidator`, `int64AtLeastValidator`, the update policy's `int64BetweenValidator`, `asgStringOneOfValidator`, `listStringOneOfValidator`, and the wait condition's `signalHandleIDValidator`, `rfc3339Validator`).
+- `terraform-plugin-framework-validators` is deliberately not a dependency: schema validators are hand-rolled (`pseudoParametersStackNameValidator`, `stringNotEmptyValidator`, `stringOneOfValidator`, `int64AtLeastValidator`, the update policy's `int64BetweenValidator`, `asgStringOneOfValidator`, `listStringOneOfValidator`, and the wait condition's `signalHandleIDValidator`).
 - `golangci-lint` (`.golangci.yml`) denies importing anything from `terraform-plugin-sdk/v2` (including its `acctest`, `resource`, `terraform` subpackages) — this provider is Plugin Framework only, never the older SDKv2.
 - CI (`.github/workflows/test.yml`) has a `generate` job that fails the build if `make generate` produces a diff — always run `make generate` and commit the result after adding/changing resources, functions, or `examples/`.
 - Acceptance tests are gated by `TF_ACC=1` and run against a matrix of real Terraform CLI versions in CI; unit tests (`make test`) do not require Terraform installed.
