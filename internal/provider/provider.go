@@ -43,19 +43,22 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 		Description: "The cfncompat provider exposes AWS CloudFormation intrinsic functions " +
 			"(Fn::Cidr, Fn::Join, Fn::Select, Fn::FindInMap, condition functions, and more) as Terraform " +
 			"provider-defined functions (provider::cfncompat::*), a cfncompat_custom_resource resource " +
-			"that faithfully emulates the CloudFormation Custom Resource deployment protocol, and data " +
+			"that faithfully emulates the CloudFormation Custom Resource deployment protocol, a " +
+			"cfncompat_autoscaling_update_policy resource for the Auto Scaling rolling-update policies, and data " +
 			"sources for the values CloudFormation resolves at deploy time: cfncompat_pseudo_parameters " +
 			"(the AWS::* pseudo parameters), cfncompat_availability_zones (Fn::GetAZs), and the SSM " +
 			"Parameter Store and Secrets Manager reads behind AWS::SSM::Parameter::Value<...> and the " +
 			"{{resolve:...}} dynamic references. Together they give " +
 			"CDK Terrain's Terraform/OpenTofu synthesis backend faithful CloudFormation compatibility " +
 			"semantics. All configuration is optional: the provider-defined functions work with no AWS " +
-			"configuration at all; cfncompat_custom_resource and both data sources require AWS " +
+			"configuration at all; the resources and data sources require AWS " +
 			"credentials/region to be resolvable.",
 		MarkdownDescription: "The `cfncompat` provider exposes AWS CloudFormation intrinsic functions " +
 			"(`Fn::Cidr`, `Fn::Join`, `Fn::Select`, `Fn::FindInMap`, condition functions, and more) as Terraform " +
 			"provider-defined functions (`provider::cfncompat::*`), a `cfncompat_custom_resource` resource " +
-			"that faithfully emulates the CloudFormation Custom Resource deployment protocol, and data " +
+			"that faithfully emulates the CloudFormation Custom Resource deployment protocol, a " +
+			"`cfncompat_autoscaling_update_policy` resource that polyfills the `AutoScalingRollingUpdate` and " +
+			"`AutoScalingInstanceRefresh` update policies with EC2 Auto Scaling instance refreshes, and data " +
 			"sources for the values CloudFormation resolves at deploy time: " +
 			"`cfncompat_pseudo_parameters`, which resolves the `AWS::*` pseudo parameters (`AWS::AccountId`, " +
 			"`AWS::Partition`, `AWS::Region`, `AWS::URLSuffix`, `AWS::StackName`, `AWS::StackId`, " +
@@ -67,7 +70,7 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 			"Together they give CDK Terrain's Terraform/OpenTofu synthesis backend faithful CloudFormation " +
 			"compatibility semantics.\n\n" +
 			"All configuration below is optional: the provider-defined functions work with no AWS configuration " +
-			"at all (an empty `provider \"cfncompat\" {}` block is valid). `cfncompat_custom_resource` and every " +
+			"at all (an empty `provider \"cfncompat\" {}` block is valid). The resources and every " +
 			"data source do require AWS credentials and a region to be resolvable, and use the same " +
 			"credential-resolution chain as the official `hashicorp/aws` provider.\n\n" +
 			"See [CDK Terrain](https://github.com/open-constructs/cdk-terrain) for the synthesis backend this provider supports.",
@@ -234,7 +237,7 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 			"endpoints": schema.SingleNestedAttribute{
 				Optional: true,
 				Description: "Service endpoint URL overrides, primarily for testing against LocalStack. " +
-					"Only used by cfncompat_custom_resource and the cfncompat data sources; the " +
+					"Only used by the cfncompat resources and data sources; the " +
 					"provider-defined functions make no AWS API calls.",
 				Attributes: map[string]schema.Attribute{
 					"lambda": schema.StringAttribute{
@@ -276,6 +279,12 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 						Optional: true,
 						Description: "Override the default Route 53 service endpoint URL, used only by the " +
 							"AWS::Route53::HostedZone::Id existence check of the SSM parameter data sources.",
+					},
+					"autoscaling": schema.StringAttribute{
+						Optional: true,
+						Description: "Override the default EC2 Auto Scaling service endpoint URL, used by the " +
+							"cfncompat_autoscaling_update_policy resource (which also uses the ec2 override to " +
+							"resolve launch template versions).",
 					},
 				},
 			},
@@ -329,6 +338,7 @@ func (p *CfncompatProvider) Configure(ctx context.Context, req provider.Configur
 // Resources returns the resources supported by this provider.
 func (p *CfncompatProvider) Resources(ctx context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
+		NewAutoscalingUpdatePolicyResource,
 		NewCustomResource,
 	}
 }

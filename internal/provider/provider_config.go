@@ -79,6 +79,8 @@ type providerEndpointsModel struct {
 	SSM            types.String `tfsdk:"ssm"`
 	SecretsManager types.String `tfsdk:"secretsmanager"`
 	Route53        types.String `tfsdk:"route53"`
+
+	AutoScaling types.String `tfsdk:"autoscaling"`
 }
 
 // EndpointsConfig holds resolved, optional per-service endpoint URL
@@ -94,6 +96,8 @@ type EndpointsConfig struct {
 	SSM            string
 	SecretsManager string
 	Route53        string
+
+	AutoScaling string
 }
 
 // toEndpointsConfig converts the (possibly nil) endpoints block into an
@@ -112,6 +116,8 @@ func (m *providerEndpointsModel) toEndpointsConfig() EndpointsConfig {
 		SSM:            m.SSM.ValueString(),
 		SecretsManager: m.SecretsManager.ValueString(),
 		Route53:        m.Route53.ValueString(),
+
+		AutoScaling: m.AutoScaling.ValueString(),
 	}
 }
 
@@ -135,8 +141,7 @@ type ProviderData struct {
 	// CustomResourceBucket is the default S3 bucket for custom-resource
 	// response transport; may be empty (resources fall back accordingly).
 	CustomResourceBucket string
-	// Endpoints holds lambda/sns/s3/sts/ec2 endpoint URL overrides; may be
-	// zero.
+	// Endpoints holds the per-service endpoint URL overrides; may be zero.
 	Endpoints EndpointsConfig
 }
 
