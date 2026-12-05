@@ -25,10 +25,9 @@ Polyfills [`AWS::CloudFormation::WaitCondition`](https://docs.aws.amazon.com/AWS
 # CreationPolicy.ResourceSignal { Count = 1, Timeout = PT10M } on an instance
 # whose user data runs cfn-signal against cfncompat_wait_condition_handle.web.
 resource "cfncompat_wait_condition" "web" {
-  handle_id         = cfncompat_wait_condition_handle.web.id
-  handle_expires_at = cfncompat_wait_condition_handle.web.expires_at
-  signal_count      = 1
-  timeout           = 600
+  handle_id    = cfncompat_wait_condition_handle.web.id
+  signal_count = 1
+  timeout      = 600
 
   target = {
     type = "AWS::EC2::Instance"
@@ -45,10 +44,9 @@ resource "aws_lb_target_group_attachment" "web" {
 
 # An Auto Scaling group: AutoScalingCreationPolicy.MinSuccessfulInstancesPercent.
 resource "cfncompat_wait_condition" "fleet" {
-  handle_id         = cfncompat_wait_condition_handle.fleet.id
-  handle_expires_at = cfncompat_wait_condition_handle.fleet.expires_at
-  signal_count      = 4 # the group's desired capacity
-  timeout           = 900
+  handle_id    = cfncompat_wait_condition_handle.fleet.id
+  signal_count = 4 # the group's desired capacity
+  timeout      = 900
 
   target = {
     type                             = "AWS::AutoScaling::AutoScalingGroup"
@@ -59,10 +57,9 @@ resource "cfncompat_wait_condition" "fleet" {
 
 # A plain AWS::CloudFormation::WaitCondition, Count 2, with its Data attribute.
 resource "cfncompat_wait_condition" "setup" {
-  handle_id         = cfncompat_wait_condition_handle.setup.id
-  handle_expires_at = cfncompat_wait_condition_handle.setup.expires_at
-  signal_count      = 2
-  timeout           = 1800
+  handle_id    = cfncompat_wait_condition_handle.setup.id
+  signal_count = 2
+  timeout      = 1800
 }
 
 output "setup_data" {
@@ -76,8 +73,7 @@ output "setup_data" {
 
 ### Required
 
-- `handle_expires_at` (String) `cfncompat_wait_condition_handle.<name>.expires_at`. Create errors before waiting when this is earlier than the end of the timeout, and names both times.
-- `handle_id` (String) `cfncompat_wait_condition_handle.<name>.id`. Changing it replaces the wait.
+- `handle_id` (String) `cfncompat_wait_condition_handle.<name>.id`. The id's key records when the handle's URL expires; Create errors before waiting when that is earlier than the end of the timeout, and names both times. Changing it replaces the wait.
 
 ### Optional
 
@@ -102,4 +98,4 @@ Required:
 
 Optional:
 
-- `min_successful_instances_percent` (Number) Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, 0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, rounded to a tenth of a percent, reaches it (5 instances at 50 need 3); FAILURE signals fail the wait only once success is impossible. Not verified on AWS.
+- `min_successful_instances_percent` (Number) Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, 0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, rounded to a tenth of a percent, reaches it (5 instances at 50 need 3). FAILURE signals fail the wait only once success is impossible: a design choice the AWS docs do not state (they say a failure signal fails creation). Not verified on AWS.

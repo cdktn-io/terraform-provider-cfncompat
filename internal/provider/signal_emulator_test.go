@@ -25,10 +25,9 @@ import (
 	rtterraform "github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
-// The signal emulator test drives the S3 wire path: a versioned bucket, a
-// presigned PUT, version listing and the purge. With CFNCOMPAT_TEST_CFN_BOOTSTRAP
-// pointing at AWS's aws-cfn-bootstrap-py3 tarball, the signals come from the
-// real cfn-signal in a container; without it, from the same bytes sent here.
+// The signal emulator test drives the S3 wire path. With CFNCOMPAT_TEST_CFN_BOOTSTRAP
+// set to AWS's aws-cfn-bootstrap-py3 tarball, the real cfn-signal sends the
+// signals from a container; otherwise Go sends the same bytes.
 const (
 	signalHelperImage = "public.ecr.aws/docker/library/python:3.13-slim"
 	fakeInstanceID    = "i-0fakeimds0000001"
@@ -197,7 +196,11 @@ func TestEmulatorWaitConditionSignals(t *testing.T) {
 		t.Logf("signal %v: %s", args, lastLine(out))
 	}
 	wait := func(h handleResult, count int64, timeout time.Duration) (waitResult, error) {
-		return engine.Wait(ctx, waitRequest{Bucket: bucket, Key: h.Key, ExpiresAt: h.ExpiresAt, Count: count, Timeout: timeout})
+		b, key, exp, err := parseSignalHandleID(h.ID)
+		if err != nil || b != bucket || key != h.Key || !exp.Equal(h.ExpiresAt) {
+			return waitResult{}, fmt.Errorf("handle id %q parses to %q %q %s (%v)", h.ID, b, key, exp, err)
+		}
+		return engine.Wait(ctx, waitRequest{Bucket: bucket, Key: key, ExpiresAt: exp, Count: count, Timeout: timeout})
 	}
 
 	t.Run("one success with the default UniqueId, sent while waiting", func(t *testing.T) {
@@ -244,13 +247,21 @@ func TestEmulatorWaitConditionSignals(t *testing.T) {
 		}
 	})
 
-	t.Run("a FAILURE ends the wait with its reason", func(t *testing.T) {
-		h := newHandle(t)
-		signal(t, h.URL, "-e", "1", "-i", "x")
-		signal(t, h.URL, "-e", "3", "-i", "y", "-r", "boom")
-		_, err := wait(h, 2, time.Minute)
-		if err == nil || !strings.Contains(err.Error(), "x: Configuration failed.") || !strings.Contains(err.Error(), "y: boom") {
-			t.Fatalf("Wait error = %v", err)
+	t.Run("the first FAILURE ends the wait with its reason", func(t *testing.T) {
+		for _, c := range []struct {
+			args          []string
+			want, notWant string
+		}{
+			{[]string{"-e", "1", "-i", "x"}, "x: Configuration failed.", "y:"},
+			{[]string{"-e", "3", "-i", "y", "-r", "boom"}, "y: boom", "x:"},
+		} {
+			h := newHandle(t)
+			signal(t, h.URL, c.args...)
+			signal(t, h.URL, "-e", "0", "-i", "late")
+			res, err := wait(h, 1, time.Minute)
+			if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), c.notWant) || len(res.Successes) != 0 {
+				t.Fatalf("Wait = %+v, error %v", res, err)
+			}
 		}
 	})
 
@@ -324,13 +335,33 @@ provider "cfncompat" {
 `, creds.AccessKeyID, creds.SecretAccessKey, bucket, em.endpoint)
 }
 
+// requireTerraformCLI fails before any container starts when the CLI cannot
+// run: terraform-plugin-testing then exits the process and skips t.Cleanup.
+func requireTerraformCLI(t *testing.T) {
+	t.Helper()
+	bin := os.Getenv("TF_ACC_TERRAFORM_PATH")
+	if bin == "" {
+		if os.Getenv("TF_ACC_TERRAFORM_VERSION") != "" {
+			return // plugin-testing downloads that version itself
+		}
+		var err error
+		if bin, err = exec.LookPath("terraform"); err != nil {
+			t.Fatalf("no terraform on PATH and TF_ACC_TERRAFORM_PATH is unset: %v", err)
+		}
+	}
+	if out, err := exec.Command(bin, "version").CombinedOutput(); err != nil {
+		t.Fatalf("%s version: %v: %s", bin, err, out)
+	}
+}
+
 // TestAccEmulatorWaitCondition runs both resources through the real Terraform
-// or OpenTofu CLI against the emulator: create, signals, an in-place update
-// of the policy, an empty re-plan, and a destroy that purges the key.
+// or OpenTofu CLI against the emulator. The signals are sent from Go, never by
+// the real cfn-signal, whatever CFNCOMPAT_TEST_CFN_BOOTSTRAP says.
 func TestAccEmulatorWaitCondition(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("set TF_ACC=1 and CFNCOMPAT_TEST_EMULATOR=1 to run the CLI test against the emulator")
 	}
+	requireTerraformCLI(t)
 	em := startEmulatorContainer(t, true)
 	ctx := context.Background()
 	s3c := s3.NewFromConfig(em.cfg, func(o *s3.Options) {
@@ -357,10 +388,9 @@ resource "cfncompat_wait_condition_handle" "h" {
 	wait := func(count, timeout int) string {
 		return handle + fmt.Sprintf(`
 resource "cfncompat_wait_condition" "w" {
-  handle_id         = cfncompat_wait_condition_handle.h.id
-  handle_expires_at = cfncompat_wait_condition_handle.h.expires_at
-  signal_count      = %d
-  timeout           = %d
+  handle_id    = cfncompat_wait_condition_handle.h.id
+  signal_count = %d
+  timeout      = %d
 }
 
 output "data" {
@@ -368,7 +398,33 @@ output "data" {
 }
 `, count, timeout)
 	}
-	var url string
+	// The failing wait gets a handle of its own, so its FAILURE never
+	// reaches the key the passing wait counted.
+	failing := func(withWait bool) string {
+		cfg := wait(3, 600) + `
+resource "cfncompat_wait_condition_handle" "f" {
+  key_prefix = "CliStack/Failing/"
+}
+`
+		if withWait {
+			cfg += `
+resource "cfncompat_wait_condition" "f" {
+  handle_id = cfncompat_wait_condition_handle.f.id
+  timeout   = 30
+}
+`
+		}
+		return cfg
+	}
+	failure := regexp.MustCompile(`(?s)FAILURE.*bad: broken`)
+	var url, failURL string
+	// sameURL proves the URL is never re-signed after create.
+	sameURL := func(s *rtterraform.State) error {
+		if got := s.RootModule().Resources["cfncompat_wait_condition_handle.h"].Primary.Attributes["url"]; got != url {
+			return fmt.Errorf("the handle URL changed after create:\n%s\nwas\n%s", got, url)
+		}
+		return nil
+	}
 	rtresource.Test(t, rtresource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy: func(*rtterraform.State) error {
@@ -386,7 +442,7 @@ output "data" {
 				Config: handle,
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckResourceAttr("cfncompat_wait_condition_handle.h", "bucket", bucket),
-					rtresource.TestMatchResourceAttr("cfncompat_wait_condition_handle.h", "key", regexp.MustCompile(`^CliStack/cfncompat/signals/[0-9a-f-]{36}$`)),
+					rtresource.TestMatchResourceAttr("cfncompat_wait_condition_handle.h", "key", regexp.MustCompile(`^CliStack/cfncompat/signals/[0-9a-f-]{36}/until-\d{8}T\d{6}Z$`)),
 					func(s *rtterraform.State) error {
 						a := s.RootModule().Resources["cfncompat_wait_condition_handle.h"].Primary.Attributes
 						url = a["url"]
@@ -406,6 +462,7 @@ output "data" {
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckOutput("data", `{"one":"1","two":"2"}`),
 					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.w", "success_count", "2"),
+					sameURL,
 				),
 			},
 			{
@@ -416,9 +473,38 @@ output "data" {
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.w", "signal_count", "3"),
 					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.w", "success_count", "2"),
+					sameURL,
 				),
 			},
 			{Config: wait(3, 600), PlanOnly: true},
+			{RefreshState: true, Check: sameURL},
+			{
+				Config: failing(false),
+				Check: func(s *rtterraform.State) error {
+					failURL = s.RootModule().Resources["cfncompat_wait_condition_handle.f"].Primary.Attributes["url"]
+					return sameURL(s)
+				},
+			},
+			{
+				PreConfig: func() {
+					if _, err := sender.send(failURL, "-e", "1", "-i", "bad", "-r", "broken"); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:      failing(true),
+				ExpectError: failure,
+			},
+			{
+				// The failed create wrote no state, so the wait is planned
+				// as a create, not a replace, and fails again.
+				Config: failing(true),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("cfncompat_wait_condition.f", plancheck.ResourceActionCreate),
+					plancheck.ExpectResourceAction("cfncompat_wait_condition_handle.f", plancheck.ResourceActionNoop),
+					plancheck.ExpectResourceAction("cfncompat_wait_condition.w", plancheck.ResourceActionNoop),
+				}},
+				ExpectError: failure,
+			},
 		},
 	})
 }
@@ -437,8 +523,7 @@ provider "cfncompat" {
 	wait := func(body string) string {
 		return provider + `
 resource "cfncompat_wait_condition" "w" {
-  handle_id         = "bucket/Stack/cfncompat/signals/u"
-  handle_expires_at = "2030-01-01T00:00:00Z"
+  handle_id = "bucket/Stack/cfncompat/signals/u/until-20300101T000000Z"
 ` + body + "\n}\n"
 	}
 	steps := []rtresource.TestStep{
@@ -461,10 +546,14 @@ resource "cfncompat_wait_condition" "w" {
 }`), PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)target.type\s+must\s+be\s+one\s+of`)},
 		{Config: provider + `
 resource "cfncompat_wait_condition" "w" {
-  handle_id         = "just-a-uuid"
-  handle_expires_at = "soon"
+  handle_id = "just-a-uuid"
 }
-`, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)not\s+a\s+cfncompat_wait_condition_handle\s+id.*RFC\s+3339`)},
+`, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)not\s+a\s+cfncompat_wait_condition_handle\s+id`)},
+		{Config: provider + `
+resource "cfncompat_wait_condition" "w" {
+  handle_id = "bucket/Stack/cfncompat/signals/u"
+}
+`, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)not\s+a\s+cfncompat_wait_condition_handle\s+id.*until-<expiry>`)},
 		{Config: provider + `
 resource "cfncompat_wait_condition_handle" "h" {
   bucket     = "b"

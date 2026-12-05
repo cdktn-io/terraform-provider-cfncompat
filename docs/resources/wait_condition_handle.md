@@ -72,11 +72,11 @@ resource "aws_instance" "web" {
 - `bucket` (String) Versioned S3 bucket for the signals. Defaults to the provider's `signal_bucket`. Changing it replaces the handle.
 - `expires_in` (Number) Requested URL lifetime in seconds, 1-604800 (7 days, the SigV4 maximum, and the default). Changing it replaces the handle.
 - `generation` (String) Any string; a change replaces the handle and so mints a new URL. Set it to a hash of the target's create-only properties so that a target replacement also renews its handle.
-- `key_prefix` (String) Prefix for the key, which is `<key_prefix>cfncompat/signals/<uuid>`. Changing it replaces the handle.
+- `key_prefix` (String) Prefix for the key, which is `<key_prefix>cfncompat/signals/<uuid>/until-<expires_at>` (`expires_at` as `20060102T150405Z`). Changing it replaces the handle.
 
 ### Read-Only
 
-- `expires_at` (String) When the URL stops working (RFC 3339): the earlier of the requested lifetime and the signing credentials' expiry. Pass it to `cfncompat_wait_condition.handle_expires_at`.
-- `id` (String) `<bucket>/<key>`. Pass it to `cfncompat_wait_condition.handle_id`.
+- `expires_at` (String) When the URL stops working (RFC 3339): the earlier of the requested lifetime and the signing credentials' expiry, rounded down to the second. The key records the same time.
+- `id` (String) `<bucket>/<key>`. Pass it to `cfncompat_wait_condition.handle_id`, which reads the URL's expiry from the key.
 - `key` (String) The S3 key signals are written to.
 - `url` (String, Sensitive) The presigned PUT URL (`Ref` of a WaitConditionHandle). A bearer credential for one key.

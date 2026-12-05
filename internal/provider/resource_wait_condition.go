@@ -45,15 +45,14 @@ type WaitConditionResource struct {
 }
 
 type waitConditionModel struct {
-	ID              types.String `tfsdk:"id"`
-	HandleID        types.String `tfsdk:"handle_id"`
-	HandleExpiresAt types.String `tfsdk:"handle_expires_at"`
-	SignalCount     types.Int64  `tfsdk:"signal_count"`
-	Timeout         types.Int64  `tfsdk:"timeout"`
-	Target          types.Object `tfsdk:"target"`
-	Data            types.String `tfsdk:"data"`
-	SuccessCount    types.Int64  `tfsdk:"success_count"`
-	UniqueIDs       types.List   `tfsdk:"unique_ids"`
+	ID           types.String `tfsdk:"id"`
+	HandleID     types.String `tfsdk:"handle_id"`
+	SignalCount  types.Int64  `tfsdk:"signal_count"`
+	Timeout      types.Int64  `tfsdk:"timeout"`
+	Target       types.Object `tfsdk:"target"`
+	Data         types.String `tfsdk:"data"`
+	SuccessCount types.Int64  `tfsdk:"success_count"`
+	UniqueIDs    types.List   `tfsdk:"unique_ids"`
 }
 
 type waitTargetModel struct {
@@ -95,16 +94,12 @@ func (r *WaitConditionResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"handle_id": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "`cfncompat_wait_condition_handle.<name>.id`. Changing it replaces the wait.",
-				Validators:          []validator.String{signalHandleIDValidator{}},
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-			},
-			"handle_expires_at": schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "`cfncompat_wait_condition_handle.<name>.expires_at`. Create errors before waiting " +
-					"when this is earlier than the end of the timeout, and names both times.",
-				Validators: []validator.String{rfc3339Validator{argument: "handle_expires_at"}},
+				MarkdownDescription: "`cfncompat_wait_condition_handle.<name>.id`. The id's key records when the handle's " +
+					"URL expires; Create errors before waiting when that is earlier than the end of the timeout, and names " +
+					"both times. Changing it replaces the wait.",
+				Validators:    []validator.String{signalHandleIDValidator{}},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"signal_count": schema.Int64Attribute{
 				Optional:            true,
@@ -144,8 +139,9 @@ func (r *WaitConditionResource) Schema(_ context.Context, _ resource.SchemaReque
 						Optional: true,
 						MarkdownDescription: "Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, " +
 							"0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, " +
-							"rounded to a tenth of a percent, reaches it (5 instances at 50 need 3); FAILURE signals fail the " +
-							"wait only once success is impossible. Not verified on AWS.",
+							"rounded to a tenth of a percent, reaches it (5 instances at 50 need 3). FAILURE signals fail the " +
+							"wait only once success is impossible: a design choice the AWS docs do not state (they say a " +
+							"failure signal fails creation). Not verified on AWS.",
 						Validators: []validator.Int64{int64BetweenValidator{argument: "min_successful_instances_percent", min: 0, max: 100}},
 					},
 				},
@@ -250,13 +246,9 @@ func (r *WaitConditionResource) Create(ctx context.Context, req resource.CreateR
 }
 
 func (m waitConditionModel) waitRequest(ctx context.Context) (waitRequest, error) {
-	bucket, key, err := parseSignalHandleID(m.HandleID.ValueString())
+	bucket, key, exp, err := parseSignalHandleID(m.HandleID.ValueString())
 	if err != nil {
 		return waitRequest{}, err
-	}
-	exp, err := time.Parse(time.RFC3339, m.HandleExpiresAt.ValueString())
-	if err != nil {
-		return waitRequest{}, fmt.Errorf("handle_expires_at: %w", err)
 	}
 	req := waitRequest{
 		Bucket: bucket, Key: key, ExpiresAt: exp,
@@ -308,7 +300,7 @@ func (r *WaitConditionResource) Delete(_ context.Context, _ resource.DeleteReque
 type signalHandleIDValidator struct{}
 
 func (signalHandleIDValidator) Description(_ context.Context) string {
-	return "handle_id must be a cfncompat_wait_condition_handle id (<bucket>/<key>)"
+	return "handle_id must be a cfncompat_wait_condition_handle id"
 }
 
 func (v signalHandleIDValidator) MarkdownDescription(ctx context.Context) string {
@@ -319,24 +311,7 @@ func (signalHandleIDValidator) ValidateString(_ context.Context, req validator.S
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	if _, _, err := parseSignalHandleID(req.ConfigValue.ValueString()); err != nil {
+	if _, _, _, err := parseSignalHandleID(req.ConfigValue.ValueString()); err != nil {
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid handle_id", err.Error()+".")
-	}
-}
-
-type rfc3339Validator struct{ argument string }
-
-func (v rfc3339Validator) Description(_ context.Context) string {
-	return v.argument + " must be an RFC 3339 timestamp"
-}
-
-func (v rfc3339Validator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (v rfc3339Validator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	if _, err := time.Parse(time.RFC3339, req.ConfigValue.ValueString()); err != nil {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid "+v.argument, fmt.Sprintf("%s, got %q.", v.Description(context.Background()), req.ConfigValue.ValueString()))
 	}
 }

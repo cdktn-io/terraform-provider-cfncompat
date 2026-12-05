@@ -34,6 +34,10 @@ const (
 	signalDefaultPollInterval = 2 * time.Second
 	signalMaxErrorBackoff     = 30 * time.Second
 	signalKeyInfix            = "cfncompat/signals/"
+	// signalKeyExpiry tags the last key segment with the URL's expiry, so a
+	// handle id cannot name a key without the expiry its URL was signed for.
+	signalKeyExpiry       = "/until-"
+	signalKeyExpiryLayout = "20060102T150405Z"
 	// signalTargetLookupWindow bounds retries of a target that EC2 or Auto
 	// Scaling does not list yet (eventual consistency right after create).
 	signalTargetLookupWindow = 2 * time.Minute
@@ -50,18 +54,18 @@ type signalObjectVersion struct {
 	DeleteMarker bool
 }
 
-// signalPresigned is a presigned PUT URL and the expiry of the credentials
-// that signed it (zero when they do not expire).
-type signalPresigned struct {
-	URL               string
-	SignedAt          time.Time
-	CredentialsExpiry time.Time
+// signalSession is one retrieved credential set; Expiry is zero when the
+// credentials do not expire. A presigned URL is bound to it.
+type signalSession struct {
+	Credentials aws.Credentials
+	Expiry      time.Time
 }
 
 // signalStore is the S3 surface of the signal engine; faked in tests.
 type signalStore interface {
 	BucketVersioning(ctx context.Context, bucket string) (string, error)
-	PresignPut(ctx context.Context, bucket, key string, expires time.Duration) (signalPresigned, error)
+	SigningSession(ctx context.Context) (signalSession, error)
+	PresignPut(ctx context.Context, session signalSession, bucket, key string, expires time.Duration) (string, error)
 	// ListVersions returns versions and delete markers of exactly key, in
 	// S3's order (most recently stored first).
 	ListVersions(ctx context.Context, bucket, key string) ([]signalObjectVersion, error)
@@ -116,7 +120,8 @@ type handleResult struct {
 	Warnings  []string
 }
 
-// CreateHandle checks the bucket is versioned and presigns a PUT for a new key.
+// CreateHandle checks the bucket is versioned and presigns a PUT for a new
+// key that records the URL's expiry, which the wait reads from the handle id.
 func (e *signalEngine) CreateHandle(ctx context.Context, req handleRequest) (handleResult, error) {
 	if req.Bucket == "" {
 		return handleResult{}, errors.New("no S3 bucket configured for signals: set bucket on this " +
@@ -140,14 +145,25 @@ func (e *signalEngine) CreateHandle(ctx context.Context, req handleRequest) (han
 	if err != nil {
 		return handleResult{}, err
 	}
-	key := req.KeyPrefix + signalKeyInfix + id
-	p, err := e.store.PresignPut(ctx, req.Bucket, key, req.ExpiresIn)
+	session, err := e.store.SigningSession(ctx)
 	if err != nil {
 		return handleResult{}, fmt.Errorf("presigning the signal URL: %w", err)
 	}
-	res := handleResult{ID: req.Bucket + "/" + key, Key: key, URL: p.URL, ExpiresAt: p.SignedAt.Add(req.ExpiresIn).UTC()}
-	if !p.CredentialsExpiry.IsZero() && p.CredentialsExpiry.Before(res.ExpiresAt) {
-		res.ExpiresAt = p.CredentialsExpiry.UTC()
+	// Taken before signing and rounded down, so it is never later than the
+	// URL's real expiry.
+	expiresAt := e.clock().Add(req.ExpiresIn).UTC()
+	early := !session.Expiry.IsZero() && session.Expiry.Before(expiresAt)
+	if early {
+		expiresAt = session.Expiry.UTC()
+	}
+	expiresAt = expiresAt.Truncate(time.Second)
+	key := req.KeyPrefix + signalKeyInfix + id + signalKeyExpiry + expiresAt.Format(signalKeyExpiryLayout)
+	url, err := e.store.PresignPut(ctx, session, req.Bucket, key, req.ExpiresIn)
+	if err != nil {
+		return handleResult{}, fmt.Errorf("presigning the signal URL: %w", err)
+	}
+	res := handleResult{ID: req.Bucket + "/" + key, Key: key, URL: url, ExpiresAt: expiresAt}
+	if early {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("The signal URL expires at %s, when the credentials "+
 			"that signed it expire, not after the requested %s. A presigned URL is bound to its signing session. "+
 			"Sign with long-lived credentials for a longer window.",
@@ -174,13 +190,25 @@ func (e *signalEngine) DeleteHandle(ctx context.Context, bucket, key string) err
 	return nil
 }
 
-// parseSignalHandleID splits a handle id "<bucket>/<key>".
-func parseSignalHandleID(id string) (bucket, key string, err error) {
+// parseSignalHandleID splits a handle id "<bucket>/<key>" and reads the URL
+// expiry recorded in the key's last segment.
+func parseSignalHandleID(id string) (bucket, key string, expiresAt time.Time, err error) {
+	bad := fmt.Errorf("%q is not a cfncompat_wait_condition_handle id "+
+		"(<bucket>/<key_prefix>cfncompat/signals/<uuid>/until-<expiry>)", id)
 	bucket, key, ok := strings.Cut(id, "/")
-	if !ok || bucket == "" || !strings.Contains(key, signalKeyInfix) {
-		return "", "", fmt.Errorf("%q is not a cfncompat_wait_condition_handle id (<bucket>/<key>)", id)
+	i := strings.LastIndex(key, signalKeyInfix)
+	if !ok || bucket == "" || i < 0 {
+		return "", "", time.Time{}, bad
 	}
-	return bucket, key, nil
+	name, until, ok := strings.Cut(key[i+len(signalKeyInfix):], signalKeyExpiry)
+	if !ok || name == "" {
+		return "", "", time.Time{}, bad
+	}
+	expiresAt, perr := time.Parse(signalKeyExpiryLayout, until)
+	if perr != nil {
+		return "", "", time.Time{}, bad
+	}
+	return bucket, key, expiresAt, nil
 }
 
 // --- wait -------------------------------------------------------------------
@@ -283,7 +311,7 @@ func (e *signalEngine) Wait(ctx context.Context, req waitRequest) (waitResult, e
 	for {
 		versions, err := e.store.ListVersions(ctx, req.Bucket, req.Key)
 		if err == nil {
-			err = e.consume(ctx, req, versions, notBefore, seen, ids, &res)
+			err = e.consume(ctx, req, versions, notBefore, allowedFailures, seen, ids, &res)
 		}
 		if err != nil {
 			if signalFatal(err) {
@@ -314,9 +342,11 @@ func (e *signalEngine) Wait(ctx context.Context, req waitRequest) (waitResult, e
 	}
 }
 
-// consume reads new versions oldest first and applies first-wins per UniqueId.
+// consume reads new versions oldest first, applies first-wins per UniqueId,
+// and stops at the first signal that decides the wait, so arrival order, not
+// poll timing, decides between a FAILURE and the last needed SUCCESS.
 func (e *signalEngine) consume(ctx context.Context, req waitRequest, versions []signalObjectVersion,
-	notBefore time.Time, seen, ids map[string]bool, res *waitResult) error {
+	notBefore time.Time, allowedFailures int64, seen, ids map[string]bool, res *waitResult) error {
 	// S3 lists newest first; reversing keeps arrival order for equal timestamps.
 	ordered := make([]signalObjectVersion, 0, len(versions))
 	for i := len(versions) - 1; i >= 0; i-- {
@@ -325,6 +355,9 @@ func (e *signalEngine) consume(ctx context.Context, req waitRequest, versions []
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].LastModified.Before(ordered[j].LastModified) })
 
 	for _, v := range ordered {
+		if int64(len(res.Successes)) >= res.Required || int64(len(res.Failures)) > allowedFailures {
+			return nil
+		}
 		if v.DeleteMarker || seen[v.VersionID] || v.LastModified.Before(notBefore) {
 			continue
 		}
@@ -370,6 +403,10 @@ func parseSignal(body []byte) (signalRecord, error) {
 	}
 	if rec.Status != "SUCCESS" && rec.Status != "FAILURE" {
 		return signalRecord{}, fmt.Errorf("signal Status %q is neither SUCCESS nor FAILURE", rec.Status)
+	}
+	// SignalResource's UniqueId constraint: 1-64 characters.
+	if n := len([]rune(rec.UniqueID)); n < 1 || n > 64 {
+		return signalRecord{}, fmt.Errorf("signal UniqueId %q is not 1-64 characters", rec.UniqueID)
 	}
 	return rec, nil
 }
@@ -497,33 +534,36 @@ func (s *s3SignalStore) BucketVersioning(ctx context.Context, bucket string) (st
 	return string(out.Status), nil
 }
 
-// PresignPut signs with one retrieved credential set, so the reported
-// expiry is that of the session the URL is bound to. Content-Type is left
-// unsigned: cfn-signal sends an empty one.
-func (s *s3SignalStore) PresignPut(ctx context.Context, bucket, key string, expires time.Duration) (signalPresigned, error) {
+// SigningSession retrieves one credential set, so the expiry it reports is
+// that of the session every URL signed with it is bound to.
+func (s *s3SignalStore) SigningSession(ctx context.Context) (signalSession, error) {
 	if s.credentials == nil {
-		return signalPresigned{}, errors.New("no AWS credentials configured")
+		return signalSession{}, errors.New("no AWS credentials configured")
 	}
 	creds, err := s.credentials.Retrieve(ctx)
 	if err != nil {
-		return signalPresigned{}, fmt.Errorf("retrieving credentials: %w", err)
+		return signalSession{}, fmt.Errorf("retrieving credentials: %w", err)
 	}
-	signedAt := time.Now()
+	sess := signalSession{Credentials: creds}
+	if creds.CanExpire {
+		sess.Expiry = creds.Expires
+	}
+	return sess, nil
+}
+
+// PresignPut leaves Content-Type unsigned: cfn-signal sends an empty one.
+func (s *s3SignalStore) PresignPut(ctx context.Context, session signalSession, bucket, key string, expires time.Duration) (string, error) {
 	pc := s3.NewPresignClient(s.client, func(o *s3.PresignOptions) {
 		o.Expires = expires
 		o.ClientOptions = append(o.ClientOptions, func(co *s3.Options) {
-			co.Credentials = credentials.StaticCredentialsProvider{Value: creds}
+			co.Credentials = credentials.StaticCredentialsProvider{Value: session.Credentials}
 		})
 	})
 	req, err := pc.PresignPutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 	if err != nil {
-		return signalPresigned{}, err
+		return "", err
 	}
-	p := signalPresigned{URL: req.URL, SignedAt: signedAt}
-	if creds.CanExpire {
-		p.CredentialsExpiry = creds.Expires
-	}
-	return p, nil
+	return req.URL, nil
 }
 
 func (s *s3SignalStore) ListVersions(ctx context.Context, bucket, key string) ([]signalObjectVersion, error) {

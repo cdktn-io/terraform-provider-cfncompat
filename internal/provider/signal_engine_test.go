@@ -71,12 +71,16 @@ func (f *fakeSignalStore) BucketVersioning(context.Context, string) (string, err
 	return f.versioning, nil
 }
 
-func (f *fakeSignalStore) PresignPut(_ context.Context, bucket, key string, expires time.Duration) (signalPresigned, error) {
+func (f *fakeSignalStore) SigningSession(context.Context) (signalSession, error) {
+	return signalSession{Expiry: f.credsExpy}, nil
+}
+
+func (f *fakeSignalStore) PresignPut(_ context.Context, _ signalSession, bucket, key string, expires time.Duration) (string, error) {
 	if f.presignErr != nil {
-		return signalPresigned{}, f.presignErr
+		return "", f.presignErr
 	}
-	return signalPresigned{URL: fmt.Sprintf("https://%s.s3.amazonaws.com/%s?X-Amz-Expires=%d", bucket, key, int(expires.Seconds())),
-		SignedAt: f.now(), CredentialsExpiry: f.credsExpy}, nil
+	return fmt.Sprintf("https://%s.s3.amazonaws.com/%s?X-Amz-Date=%s&X-Amz-Expires=%d", bucket, key,
+		f.now().UTC().Format(signalKeyExpiryLayout), int(expires.Seconds())), nil
 }
 
 func (f *fakeSignalStore) ListVersions(_ context.Context, _, key string) ([]signalObjectVersion, error) {
@@ -158,7 +162,7 @@ func (f *fakeSignalTargets) GroupCreatedTime(_ context.Context, name string) (ti
 	return t, nil
 }
 
-const testKey = "MyStack/cfncompat/signals/abc"
+const testKey = "MyStack/cfncompat/signals/abc/until-20991231T000000Z"
 
 func testSignalEngine(store *fakeSignalStore, targets *fakeSignalTargets) *signalEngine {
 	if targets == nil {
@@ -509,6 +513,12 @@ func TestSignalCreateHandle(t *testing.T) {
 		if !strings.HasPrefix(res.Key, "Stack/Web/cfncompat/signals/") || res.ID != "b/"+res.Key || !strings.Contains(res.URL, res.Key) {
 			t.Errorf("res = %+v", res)
 		}
+		if !strings.HasSuffix(res.Key, "/until-"+res.ExpiresAt.Format(signalKeyExpiryLayout)) {
+			t.Errorf("key %q does not record expires_at %s", res.Key, res.ExpiresAt)
+		}
+		if _, _, exp, err := parseSignalHandleID(res.ID); err != nil || !exp.Equal(res.ExpiresAt) {
+			t.Errorf("the handle id gives expiry %s (%v), want %s", exp, err, res.ExpiresAt)
+		}
 		if d := time.Until(res.ExpiresAt); d < 59*time.Minute || d > time.Hour {
 			t.Errorf("expires in %s, want about an hour", d)
 		}
@@ -523,8 +533,11 @@ func TestSignalCreateHandle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.ExpiresAt.Equal(store.credsExpy.UTC()) || len(res.Warnings) != 1 {
+		if !res.ExpiresAt.Equal(store.credsExpy.UTC().Truncate(time.Second)) || len(res.Warnings) != 1 {
 			t.Errorf("res = %+v", res)
+		}
+		if _, _, exp, _ := parseSignalHandleID(res.ID); !exp.Equal(res.ExpiresAt) {
+			t.Errorf("the handle id gives expiry %s, want the credentials' %s", exp, res.ExpiresAt)
 		}
 	})
 	for _, status := range []string{"Suspended", ""} {
@@ -571,13 +584,84 @@ func TestSignalDeleteHandleMissingBucket(t *testing.T) {
 }
 
 func TestParseSignalHandleID(t *testing.T) {
-	b, k, err := parseSignalHandleID("bucket/Stack/cfncompat/signals/u")
-	if err != nil || b != "bucket" || k != "Stack/cfncompat/signals/u" {
-		t.Errorf("got %q %q %v", b, k, err)
+	b, k, exp, err := parseSignalHandleID("bucket/Stack/cfncompat/signals/u/until-20261205T103000Z")
+	if err != nil || b != "bucket" || k != "Stack/cfncompat/signals/u/until-20261205T103000Z" ||
+		!exp.Equal(time.Date(2026, 12, 5, 10, 30, 0, 0, time.UTC)) {
+		t.Errorf("got %q %q %s %v", b, k, exp, err)
 	}
-	for _, bad := range []string{"", "bucket", "/cfncompat/signals/u", "bucket/other/key"} {
-		if _, _, err := parseSignalHandleID(bad); err == nil {
+	for _, bad := range []string{"", "bucket", "/cfncompat/signals/u/until-20261205T103000Z", "bucket/other/key",
+		"bucket/Stack/cfncompat/signals/u", "bucket/Stack/cfncompat/signals/u/until-tomorrow",
+		"bucket/Stack/cfncompat/signals//until-20261205T103000Z"} {
+		if _, _, _, err := parseSignalHandleID(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+// A FAILURE stored before the SUCCESS that would complete the count fails
+// the wait even when one poll sees both, as CloudFormation fails at once.
+func TestSignalWaitEarlierFailureWinsWithinOnePoll(t *testing.T) {
+	cases := []struct {
+		name    string
+		count   int64
+		target  *signalTarget
+		signals [][2]string // status, UniqueId, in arrival order
+	}{
+		{"count 1", 1, nil, [][2]string{{"FAILURE", "a"}, {"SUCCESS", "b"}}},
+		{"count 2", 2, nil, [][2]string{{"FAILURE", "i-1"}, {"SUCCESS", "i-2"}, {"SUCCESS", "i-3"}}},
+		{"group at 100%", 2, &signalTarget{Type: signalTargetASG, ID: "g", MinSuccessPercent: 100},
+			[][2]string{{"SUCCESS", "i-1"}, {"FAILURE", "i-2"}, {"SUCCESS", "i-3"}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := newFakeSignalStore()
+			t0 := time.Now()
+			for i, sg := range c.signals {
+				store.signal(testKey, sg[0], sg[1], "", t0.Add(time.Duration(i)*time.Second))
+			}
+			var targets *fakeSignalTargets
+			req := baseWait(c.count, time.Minute)
+			if c.target != nil {
+				targets = &fakeSignalTargets{created: map[string]time.Time{"g": t0.Add(-time.Hour)}}
+				req.Target = c.target
+			}
+			res, err := testSignalEngine(store, targets).Wait(context.Background(), req)
+			if err == nil || !strings.Contains(err.Error(), "FAILURE") {
+				t.Fatalf("err = %v, res = %+v", err, res)
+			}
+			if store.listCalls != 1 {
+				t.Errorf("listCalls = %d, want the one poll that saw every signal", store.listCalls)
+			}
+		})
+	}
+}
+
+// The success that completes the count wins over a FAILURE stored after it.
+func TestSignalWaitLaterFailureDoesNotUndoSuccess(t *testing.T) {
+	store := newFakeSignalStore()
+	t0 := time.Now()
+	store.signal(testKey, "SUCCESS", "a", "", t0)
+	store.signal(testKey, "FAILURE", "b", "", t0.Add(time.Second))
+	res, err := testSignalEngine(store, nil).Wait(context.Background(), baseWait(1, time.Minute))
+	if err != nil || len(res.Failures) != 0 || res.DataJSON() != `{"a":""}` {
+		t.Fatalf("err = %v, res = %+v", err, res)
+	}
+}
+
+func TestSignalWaitRejectsUniqueIDOutsideOneTo64(t *testing.T) {
+	store := newFakeSignalStore()
+	t0 := time.Now()
+	store.put(testKey, []byte(`{"Status":"SUCCESS","Data":"x"}`), t0)
+	store.signal(testKey, "SUCCESS", strings.Repeat("u", 65), "", t0.Add(time.Second))
+	store.signal(testKey, "SUCCESS", strings.Repeat("é", 64), "ok", t0.Add(2*time.Second))
+	res, err := testSignalEngine(store, nil).Wait(context.Background(), baseWait(1, time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := res.UniqueIDs(); len(ids) != 1 || ids[0] != strings.Repeat("é", 64) {
+		t.Errorf("ids = %q", ids)
+	}
+	if len(res.Warnings) != 2 || !strings.Contains(res.Warnings[0], "UniqueId") || !strings.Contains(res.Warnings[1], "UniqueId") {
+		t.Errorf("warnings = %v", res.Warnings)
 	}
 }

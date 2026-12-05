@@ -80,9 +80,10 @@ func (r *WaitConditionHandleResource) Schema(_ context.Context, _ resource.Schem
 			"network route to S3.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "`<bucket>/<key>`. Pass it to `cfncompat_wait_condition.handle_id`.",
-				PlanModifiers:       keep,
+				Computed: true,
+				MarkdownDescription: "`<bucket>/<key>`. Pass it to `cfncompat_wait_condition.handle_id`, which reads the " +
+					"URL's expiry from the key.",
+				PlanModifiers: keep,
 			},
 			"bucket": schema.StringAttribute{
 				Optional: true,
@@ -93,9 +94,10 @@ func (r *WaitConditionHandleResource) Schema(_ context.Context, _ resource.Schem
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()},
 			},
 			"key_prefix": schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: "Prefix for the key, which is `<key_prefix>cfncompat/signals/<uuid>`. Changing it replaces the handle.",
-				PlanModifiers:       replace,
+				Optional: true,
+				MarkdownDescription: "Prefix for the key, which is `<key_prefix>cfncompat/signals/<uuid>/until-<expires_at>` " +
+					"(`expires_at` as `20060102T150405Z`). Changing it replaces the handle.",
+				PlanModifiers: replace,
 			},
 			"generation": schema.StringAttribute{
 				Optional: true,
@@ -126,7 +128,7 @@ func (r *WaitConditionHandleResource) Schema(_ context.Context, _ resource.Schem
 			"expires_at": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "When the URL stops working (RFC 3339): the earlier of the requested lifetime and the " +
-					"signing credentials' expiry. Pass it to `cfncompat_wait_condition.handle_expires_at`.",
+					"signing credentials' expiry, rounded down to the second. The key records the same time.",
 				PlanModifiers: keep,
 			},
 		},

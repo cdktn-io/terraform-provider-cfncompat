@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -115,9 +114,8 @@ func (c testAccInstanceConfig) render() string {
 	if c.WithWait {
 		wait = fmt.Sprintf(`
 resource "cfncompat_wait_condition" "web" {
-  handle_id         = cfncompat_wait_condition_handle.web.id
-  handle_expires_at = cfncompat_wait_condition_handle.web.expires_at
-  timeout           = %d
+  handle_id = cfncompat_wait_condition_handle.web.id
+  timeout   = %d
   target = {
     type = "AWS::EC2::Instance"
     id   = aws_instance.web.id
@@ -240,10 +238,23 @@ func TestAccWaitCondition_instanceSignalsFailure(t *testing.T) {
 		CheckDestroy:             testAccCheckSignalBucketGone(t, name),
 		Steps: []rtresource.TestStep{
 			{Config: cfg.render(), ExpectError: failure},
-			{Config: cfg.render(), ExpectError: failure},
+			{
+				// No wait in state (a create, not a replace) and the instance
+				// kept as it is (no-op): checked on the plan, as an erroring
+				// step runs no Check.
+				Config: cfg.render(),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("cfncompat_wait_condition.web", plancheck.ResourceActionCreate),
+					plancheck.ExpectResourceAction("aws_instance.web", plancheck.ResourceActionNoop),
+				}},
+				ExpectError: failure,
+			},
 			{
 				Config: without.render(),
-				Check:  rtresource.TestCheckResourceAttrSet("aws_instance.web", "id"),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("aws_instance.web", plancheck.ResourceActionNoop),
+				}},
+				Check: rtresource.TestCheckResourceAttrSet("aws_instance.web", "id"),
 			},
 		},
 	})
@@ -254,22 +265,21 @@ func TestAccWaitCondition_timeout(t *testing.T) {
 	testAccSignalPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc008")
 	cfg := testAccInstanceConfig{Name: name, Timeout: 120, WithWait: true}
-	without := cfg
-	without.WithWait = false
+	timedOut := regexp.MustCompile(`received\s+0\s+of\s+1\s+required\s+success\s+signals`)
 	rtresource.Test(t, rtresource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		ExternalProviders:        testAccSignalExternalProviders,
 		CheckDestroy:             testAccCheckSignalBucketGone(t, name),
 		Steps: []rtresource.TestStep{
-			{Config: cfg.render(), ExpectError: regexp.MustCompile(`received\s+0\s+of\s+1\s+required\s+success\s+signals`)},
+			{Config: cfg.render(), ExpectError: timedOut},
 			{
-				Config: without.render(),
-				Check: func(s *rtterraform.State) error {
-					if _, ok := s.RootModule().Resources["cfncompat_wait_condition.web"]; ok {
-						return errors.New("the timed-out wait condition is in state")
-					}
-					return nil
-				},
+				// A wait left in state (even tainted) would plan a replace.
+				Config: cfg.render(),
+				ConfigPlanChecks: rtresource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("cfncompat_wait_condition.web", plancheck.ResourceActionCreate),
+					plancheck.ExpectResourceAction("aws_instance.web", plancheck.ResourceActionNoop),
+				}},
+				ExpectError: timedOut,
 			},
 		},
 	})
@@ -311,10 +321,9 @@ func TestAccWaitCondition_plainWaitConditionData(t *testing.T) {
 	name := acctest.RandomWithPrefix("cfncompat-rfc008")
 	wait := `
 resource "cfncompat_wait_condition" "plain" {
-  handle_id         = cfncompat_wait_condition_handle.plain.id
-  handle_expires_at = cfncompat_wait_condition_handle.plain.expires_at
-  signal_count      = 2
-  timeout           = 120
+  handle_id    = cfncompat_wait_condition_handle.plain.id
+  signal_count = 2
+  timeout      = 120
 }
 
 output "signal1" {
@@ -464,8 +473,8 @@ func TestAccWaitCondition_targetReplacementRenewsHandle(t *testing.T) {
 }
 
 // testAccGroupConfig is a two-instance group across two zones whose user data
-// signals FAILURE in the first zone and SUCCESS in the second. Auto Scaling
-// spreads a group evenly across its zones, so exactly one of each is sent.
+// signals FAILURE in the first zone and, 90 s later, SUCCESS in the second.
+// Auto Scaling spreads a group evenly across its zones.
 func testAccGroupConfig(name string, percent string) string {
 	pct := ""
 	if percent != "" {
@@ -490,7 +499,7 @@ resource "aws_launch_template" "asg" {
     TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
     AZ=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
     CODE=0
-    if [ "$AZ" = "${data.aws_subnet.first.availability_zone}" ]; then CODE=1; fi
+    if [ "$AZ" = "${data.aws_subnet.first.availability_zone}" ]; then CODE=1; else sleep 90; fi
     test -x /opt/aws/bin/cfn-signal || dnf install -y aws-cfn-bootstrap
     /opt/aws/bin/cfn-signal -e $CODE -r "zone $AZ" '${cfncompat_wait_condition_handle.asg.url}'
   EOT
@@ -512,10 +521,9 @@ resource "aws_autoscaling_group" "asg" {
 }
 
 resource "cfncompat_wait_condition" "asg" {
-  handle_id         = cfncompat_wait_condition_handle.asg.id
-  handle_expires_at = cfncompat_wait_condition_handle.asg.expires_at
-  signal_count      = 2
-  timeout           = 900
+  handle_id    = cfncompat_wait_condition_handle.asg.id
+  signal_count = 2
+  timeout      = 900
   target = {
     type = "AWS::AutoScaling::AutoScalingGroup"
     id   = aws_autoscaling_group.asg.name
@@ -526,7 +534,8 @@ resource "cfncompat_wait_condition" "asg" {
 }
 
 // (7) Desired 2 at 50%%: one FAILURE is tolerated and one SUCCESS completes
-// the wait (required = 1 of 2). Not verified on AWS before this test.
+// the wait (required = 1 of 2). The check reads the key to prove the FAILURE
+// was stored before the SUCCESS. Not verified on AWS before this test.
 func TestAccWaitCondition_autoScalingGroupPercent(t *testing.T) {
 	testAccSignalPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc008")
@@ -540,10 +549,49 @@ func TestAccWaitCondition_autoScalingGroupPercent(t *testing.T) {
 				Check: rtresource.ComposeAggregateTestCheckFunc(
 					rtresource.TestCheckResourceAttr("cfncompat_wait_condition.asg", "success_count", "1"),
 					rtresource.TestMatchResourceAttr("cfncompat_wait_condition.asg", "unique_ids.0", regexp.MustCompile(`^i-[0-9a-f]+$`)),
+					testAccCheckFailureStoredBeforeSuccess(t, name, "cfncompat_wait_condition_handle.asg"),
 				),
 			},
 		},
 	})
+}
+
+// testAccCheckFailureStoredBeforeSuccess reads every version of the handle's
+// key and requires exactly one FAILURE stored before the counted SUCCESS.
+func testAccCheckFailureStoredBeforeSuccess(t *testing.T, bucket, handle string) rtresource.TestCheckFunc {
+	return func(s *rtterraform.State) error {
+		key, err := testAccStateAttr(s, handle, "key")
+		if err != nil {
+			return err
+		}
+		client := testAccSignalS3(t)
+		out, err := client.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{Bucket: aws.String(bucket), Prefix: aws.String(key)})
+		if err != nil {
+			return err
+		}
+		var failureAt, successAt []time.Time
+		for _, v := range out.Versions {
+			obj, err := client.GetObject(context.Background(), &s3.GetObjectInput{Bucket: aws.String(bucket), Key: v.Key, VersionId: v.VersionId})
+			if err != nil {
+				return err
+			}
+			var rec signalRecord
+			err = json.NewDecoder(obj.Body).Decode(&rec)
+			obj.Body.Close()
+			if err != nil {
+				return err
+			}
+			if rec.Status == "FAILURE" {
+				failureAt = append(failureAt, aws.ToTime(v.LastModified))
+			} else {
+				successAt = append(successAt, aws.ToTime(v.LastModified))
+			}
+		}
+		if len(failureAt) != 1 || len(successAt) != 1 || !failureAt[0].Before(successAt[0]) {
+			return fmt.Errorf("want one FAILURE stored before one SUCCESS, got FAILURE at %v and SUCCESS at %v", failureAt, successAt)
+		}
+		return nil
+	}
 }
 
 // (8) The same group at the default 100%%: the FAILURE fails the wait.

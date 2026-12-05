@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	fwschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
@@ -58,15 +59,14 @@ func waitTarget(t *testing.T, s fwschema.Schema, typ, id string, pct types.Int64
 func waitModel(t *testing.T, s fwschema.Schema) waitConditionModel {
 	t.Helper()
 	return waitConditionModel{
-		ID:              types.StringUnknown(),
-		HandleID:        types.StringValue("b/" + testKey),
-		HandleExpiresAt: types.StringValue(time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)),
-		SignalCount:     types.Int64Value(1),
-		Timeout:         types.Int64Value(1),
-		Target:          types.ObjectNull(waitTargetTypes(t, s)),
-		Data:            types.StringUnknown(),
-		SuccessCount:    types.Int64Unknown(),
-		UniqueIDs:       types.ListUnknown(types.StringType),
+		ID:           types.StringUnknown(),
+		HandleID:     types.StringValue("b/" + testKey),
+		SignalCount:  types.Int64Value(1),
+		Timeout:      types.Int64Value(1),
+		Target:       types.ObjectNull(waitTargetTypes(t, s)),
+		Data:         types.StringUnknown(),
+		SuccessCount: types.Int64Unknown(),
+		UniqueIDs:    types.ListUnknown(types.StringType),
 	}
 }
 
@@ -112,7 +112,10 @@ func TestWaitConditionSchema(t *testing.T) {
 	if !hasReplace("handle_id") {
 		t.Error("handle_id must require replacement")
 	}
-	for _, name := range []string{"signal_count", "timeout", "handle_expires_at"} {
+	if _, ok := s.Attributes["handle_expires_at"]; ok {
+		t.Error("the expiry comes from handle_id, so no separate attribute can bypass the check")
+	}
+	for _, name := range []string{"signal_count", "timeout"} {
 		a := s.Attributes[name]
 		var mods int
 		switch v := a.(type) {
@@ -132,11 +135,92 @@ func TestWaitConditionHandleSchema(t *testing.T) {
 	if !s.Attributes["url"].IsSensitive() {
 		t.Error("url must be sensitive")
 	}
-	for _, name := range []string{"key_prefix", "generation"} {
+	prior := handleModel()
+	prior.ID, prior.Bucket, prior.Key = types.StringValue("b/"+testKey), types.StringValue("b"), types.StringValue(testKey)
+	prior.URL, prior.ExpiresAt = types.StringValue("https://x"), types.StringValue("2099-12-31T00:00:00Z")
+	state := tfsdk.State{Schema: s, Raw: setRaw(t, s, &prior)}
+	plan := tfsdk.Plan{Schema: s, Raw: state.Raw}
+	ctx := context.Background()
+	for name, change := range map[string][2]string{
+		"bucket": {"b", "other"}, "key_prefix": {"Stack/Web/", "Stack/Db/"}, "generation": {"g1", "g2"},
+	} {
 		a, ok := s.Attributes[name].(fwschema.StringAttribute)
-		if !ok || len(a.PlanModifiers) == 0 {
-			t.Errorf("%s must require replacement", name)
+		if !ok {
+			t.Fatalf("%s is not a string", name)
 		}
+		resp := &planmodifier.StringResponse{PlanValue: types.StringValue(change[1])}
+		for _, m := range a.PlanModifiers {
+			m.PlanModifyString(ctx, planmodifier.StringRequest{Path: path.Root(name), State: state, Plan: plan,
+				StateValue: types.StringValue(change[0]), PlanValue: resp.PlanValue, ConfigValue: resp.PlanValue}, resp)
+		}
+		if !resp.RequiresReplace {
+			t.Errorf("changing %s must replace the handle and so mint a new URL", name)
+		}
+	}
+	exp, ok := s.Attributes["expires_in"].(fwschema.Int64Attribute)
+	if !ok {
+		t.Fatal("expires_in is not an int64")
+	}
+	iresp := &planmodifier.Int64Response{PlanValue: types.Int64Value(60)}
+	for _, m := range exp.PlanModifiers {
+		m.PlanModifyInt64(ctx, planmodifier.Int64Request{Path: path.Root("expires_in"), State: state, Plan: plan,
+			StateValue: types.Int64Value(3600), PlanValue: iresp.PlanValue, ConfigValue: iresp.PlanValue}, iresp)
+	}
+	if !iresp.RequiresReplace {
+		t.Error("changing expires_in must replace the handle")
+	}
+}
+
+// The URL is never re-signed: Read and Update on a live handle keep it.
+func TestWaitConditionHandleReadAndUpdateKeepURL(t *testing.T) {
+	s := resourceSchema(t, NewWaitConditionHandleResource())
+	store := newFakeSignalStore()
+	r := &WaitConditionHandleResource{engine: testSignalEngine(store, nil), providerData: &ProviderData{SignalBucket: "signals"}}
+	m := handleModel()
+	cresp := &resource.CreateResponse{State: nullStateFor(s)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: setRaw(t, s, &m)}}, cresp)
+	if cresp.Diagnostics.HasError() {
+		t.Fatal(errText(cresp.Diagnostics))
+	}
+	var created waitConditionHandleModel
+	cresp.State.Get(context.Background(), &created)
+	// A later clock would change the fake's URL if anything signed again.
+	store.clock = func() time.Time { return time.Now().Add(time.Hour) }
+
+	rresp := &resource.ReadResponse{State: cresp.State}
+	r.Read(context.Background(), resource.ReadRequest{State: cresp.State}, rresp)
+	uresp := &resource.UpdateResponse{State: cresp.State}
+	r.Update(context.Background(), resource.UpdateRequest{State: cresp.State, Plan: tfsdk.Plan{Schema: s, Raw: cresp.State.Raw}}, uresp)
+	for name, st := range map[string]tfsdk.State{"read": rresp.State, "update": uresp.State} {
+		var got waitConditionHandleModel
+		st.Get(context.Background(), &got)
+		if got.URL != created.URL || got.ExpiresAt != created.ExpiresAt || got.ID != created.ID {
+			t.Errorf("%s changed the handle: %+v, created %+v", name, got, created)
+		}
+	}
+	if rresp.Diagnostics.HasError() || rresp.Diagnostics.WarningsCount() != 0 {
+		t.Errorf("read diags on a live handle = %v", rresp.Diagnostics)
+	}
+}
+
+// The wait reads the URL's expiry from the handle id, recorded at signing.
+func TestWaitConditionExpiryComesFromHandleID(t *testing.T) {
+	s := resourceSchema(t, NewWaitConditionResource())
+	store := newFakeSignalStore()
+	soon := time.Now().Add(time.Minute).UTC().Truncate(time.Second)
+	key := "Stack/cfncompat/signals/u/until-" + soon.Format(signalKeyExpiryLayout)
+	store.signal(key, "SUCCESS", "i-1", "", time.Now())
+	m := waitModel(t, s)
+	m.HandleID = types.StringValue("b/" + key)
+	m.Timeout = types.Int64Value(3600)
+	r := &WaitConditionResource{engine: testSignalEngine(store, nil)}
+	resp := &resource.CreateResponse{State: nullStateFor(s)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: setRaw(t, s, &m)}}, resp)
+	if msg := errText(resp.Diagnostics); !strings.Contains(msg, soon.Format(time.RFC3339)) || !strings.Contains(msg, "before this wait's timeout") {
+		t.Fatalf("diags = %s", msg)
+	}
+	if store.listCalls != 0 || !resp.State.Raw.IsNull() {
+		t.Errorf("polled %d times or wrote state before refusing", store.listCalls)
 	}
 }
 
@@ -191,9 +275,6 @@ func TestWaitConditionAttributeValidators(t *testing.T) {
 	}
 	if str(signalHandleIDValidator{}, "b/"+testKey) || !str(signalHandleIDValidator{}, "just-a-uuid") {
 		t.Error("handle_id validator")
-	}
-	if str(rfc3339Validator{argument: "x"}, "2026-12-05T10:00:00Z") || !str(rfc3339Validator{argument: "x"}, "tomorrow") {
-		t.Error("rfc3339 validator")
 	}
 	hs := resourceSchema(t, NewWaitConditionHandleResource())
 	exp, ok := hs.Attributes["expires_in"].(fwschema.Int64Attribute)
@@ -259,7 +340,7 @@ func TestWaitConditionCreateFailureWritesNoState(t *testing.T) {
 		},
 		"timeout": func(*fakeSignalStore, *waitConditionModel) {},
 		"url expiry": func(_ *fakeSignalStore, m *waitConditionModel) {
-			m.HandleExpiresAt = types.StringValue(time.Now().UTC().Format(time.RFC3339))
+			m.HandleID = types.StringValue("b/Stack/cfncompat/signals/u/until-" + time.Now().UTC().Format(signalKeyExpiryLayout))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
