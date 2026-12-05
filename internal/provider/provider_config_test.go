@@ -46,6 +46,7 @@ func emptyProviderModel() providerModel {
 		NoProxy:                types.StringNull(),
 		Insecure:               types.BoolNull(),
 		CustomResourceBucket:   types.StringNull(),
+		SignalBucket:           types.StringNull(),
 	}
 }
 
@@ -417,6 +418,9 @@ func TestProviderConfigureEmptyConfigSucceeds(t *testing.T) {
 	}
 	if pd.CustomResourceBucket != "" {
 		t.Errorf("CustomResourceBucket = %q, want empty", pd.CustomResourceBucket)
+	}
+	if pd.SignalBucket != "" {
+		t.Errorf("SignalBucket = %q, want empty", pd.SignalBucket)
 	}
 	if pd.Endpoints != (EndpointsConfig{}) {
 		t.Errorf("Endpoints = %+v, want zero value", pd.Endpoints)
