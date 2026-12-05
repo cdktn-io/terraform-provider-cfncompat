@@ -13,4 +13,9 @@ provider "cfncompat" {
   # Default S3 bucket used for cfncompat_custom_resource response transport
   # when a resource does not set its own response_bucket.
   # custom_resource_bucket = "my-cfncompat-responses"
+
+  # Default versioned S3 bucket for cfncompat_wait_condition_handle signals
+  # when a handle does not set its own bucket. Keep it separate from the
+  # custom-resource bucket.
+  # signal_bucket = "my-cfncompat-signals"
 }
