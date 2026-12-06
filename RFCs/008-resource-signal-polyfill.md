@@ -2,14 +2,14 @@
 
 |  |  |
 |---|---|
-| **Status:** | Implemented (v1). Verified on the local AWS emulator with the real `cfn-signal` (2026-12-05) and through Terraform 1.17.0 and OpenTofu 1.13.2 against the emulator. Real-AWS acceptance tests are written and **not yet run** |
+| **Status:** | Implemented (v1). Verified on the local AWS emulator with the real `cfn-signal` (2026-12-05) and through Terraform 1.17.0 and OpenTofu 1.13.2 against the emulator. All eight real-AWS acceptance tests pass on Terraform 1.17.0, us-east-1 (2026-12-06, one at a time; not on OpenTofu) |
 | **Companion:** | `005-custom-resource-polyfill.md` (presigned S3 transport, lenient Configure), `009-update-policy-rolling-update.md` (the sibling that will consume this engine, §9) |
-| **Details:** | [`signals/evidence.md`](signals/evidence.md): the facts and their sources, including the `cfn-signal` source; [`signals/lifecycle.md`](signals/lifecycle.md): lifecycle against CloudFormation, the test inventory and what is not verified; [`signals/rolling-updates.md`](signals/rolling-updates.md): the next stage |
+| **Details:** | [`signals/evidence.md`](signals/evidence.md): the facts and their sources, including the `cfn-signal` source; [`signals/lifecycle.md`](signals/lifecycle.md): lifecycle against CloudFormation, the tests, the real-AWS results and what is not verified; [`signals/rolling-updates.md`](signals/rolling-updates.md): the next stage |
 | **Supersedes:** | RFC 002 §7.1's SQS blueprint (`tconsaws_signal`) and the README's planned `cfncompat_signal` |
 
 Tags: **[code]** verified in this repository or the `cfn-signal` source, **[cited]** AWS documentation
-(links in the evidence file), **[emulator]** shown on the local emulator, **[reading]** an
-interpretation not yet tested on AWS.
+(links in the evidence file), **[emulator]** shown on the local emulator, **[aws]** asserted by a
+real-AWS acceptance test, **[reading]** an interpretation not yet tested on AWS.
 
 ## 1. Decision
 
@@ -38,7 +38,7 @@ and `cfn-init` lines of user data is the bridge's job and not part of this RFC.
 | Signals use their own versioned bucket, separate from the custom-resource bucket; the provider refuses a bucket whose versioning is not `Enabled` | `signal_bucket` provider attribute; no fallback to `custom_resource_bucket`; `CreateHandle` |
 | The presigned URL is stored as Sensitive and never re-signed | handle `url`; Read and Update keep state |
 | The wait compares the URL's recorded expiry with its timeout and errors **before** waiting, naming both times; the check is on the URL, not on current credentials | the expiry recorded in the handle's key, read from `handle_id`; `Wait` pre-check |
-| `MinSuccessfulInstancesPercent` is in v1, rounding and FAILURE interaction from AWS docs, marked not verified on AWS | `target.min_successful_instances_percent`; §5 (the FAILURE rule is the design's, not the docs': open question) |
+| `MinSuccessfulInstancesPercent` is in v1, rounding and FAILURE interaction from AWS docs, marked not verified against CloudFormation | `target.min_successful_instances_percent`; §5 (the FAILURE rule is the design's, not the docs': open question) |
 | cfn-init metadata hosting is not in the provider (inline only, a bridge concern) | nothing here |
 
 ## 3. Schema as implemented
@@ -95,7 +95,7 @@ unit tests, as in the custom-resource engine.
   the credentials cut it short. A presigned URL is bound to its signing session [cited].
 - **Handle Read** keeps state and warns once `expires_at` has passed. **Handle Delete** lists every
   version and delete marker of exactly the key and deletes each by version id; a missing bucket
-  counts as done. The bucket can then be deleted [emulator].
+  counts as done. The bucket can then be deleted [emulator] [aws].
 - **Wait Create.** (1) Error if the expiry in `handle_id` is before `now + timeout`, naming both times. (2)
   `not_before` = the instance's `LaunchTime` or the group's `CreatedTime`, retried for up to two minutes
   while EC2 or Auto Scaling does not list the target yet; zero without a target. (3) Every 2 s plus up
@@ -113,7 +113,7 @@ unit tests, as in the custom-resource engine.
   rewrites state only and carries `data`, `success_count` and `unique_ids` over. **Read** and
   **Delete** are no-ops.
 
-## 5. `MinSuccessfulInstancesPercent` (not verified on AWS)
+## 5. `MinSuccessfulInstancesPercent` (not verified against CloudFormation)
 
 The docs: "CloudFormation rounds to the nearest tenth of a percent. For example, if you create five
 instances with a minimum successful percentage of 50, three instances must signal success" [cited].
@@ -127,11 +127,13 @@ wait only once `failures > signal_count - required`, so success is impossible; a
 first FAILURE, as for an instance. The CreationPolicy page says the opposite for `Count`: "If the
 resource receives a failure signal ... the resource creation fails"; its percentage paragraph does
 not mention failure signals; `SignalResource` says "A failure signal causes CloudFormation to
-immediately fail" [cited]. No AWS page found supports the tolerance; it is an open question for a
-real-AWS run (lifecycle.md §4). At 0%,
-`required` is 0 and the wait completes with no signal [reading]. The percentage applies to
-`signal_count`, which the bridge sets from `ResourceSignal.Count`, not to the group's live size.
-`TestAccWaitCondition_autoScalingGroupPercent` and `..._FullPercentFails` are the AWS checks.
+immediately fail" [cited]. No AWS page found supports the tolerance. On real AWS the provider
+behaves as designed: `TestAccWaitCondition_autoScalingGroupPercent` (Count 2 at 50%, one FAILURE
+stored before one SUCCESS) succeeds and `..._FullPercentFails` (100%) fails on the FAILURE [aws].
+Whether CloudFormation itself tolerates the FAILURE stays open: no CloudFormation comparison stack
+was run (lifecycle.md §4). At 0%, `required` is 0 and the wait completes with no signal [reading].
+The percentage applies to `signal_count`, which the bridge sets from `ResourceSignal.Count`, not to
+the group's live size; the AWS run cannot tell the two apart (Count equals desired capacity).
 
 ## 6. Divergences from CloudFormation
 
@@ -180,8 +182,9 @@ for a target. The instance needs no IAM to signal.
   refusal. With `TF_ACC=1` both resources also run through each CLI against the emulator, with
   signals sent from Go (never the real `cfn-signal`): the URL unchanged after update and refresh, and
   a failed wait planned again as a create. Emulator results are wire shape, not AWS fidelity.
-- **Real AWS** (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1`, us-east-1): eight tests, listed with cost in
-  [`signals/lifecycle.md`](signals/lifecycle.md) §3. Not run.
+- **Real AWS** (`TF_ACC=1 CFNCOMPAT_TEST_AWS=1`, us-east-1): eight tests, all passing on 2026-12-06
+  on Terraform 1.17.0, one at a time, nothing left in the account; asserts versus results and what
+  stays open in [`signals/lifecycle.md`](signals/lifecycle.md) §3 and §4.
 
 ## 9. How rolling updates will consume this engine (next stage)
 
