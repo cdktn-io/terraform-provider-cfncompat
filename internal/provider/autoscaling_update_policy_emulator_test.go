@@ -204,7 +204,9 @@ func TestEmulatorAutoscalingUpdatePolicyPlumbing(t *testing.T) {
 		Timeout:        2 * time.Minute,
 	}
 
-	t.Run("mode B roll reaches Successful and saves the pinned version", func(t *testing.T) {
+	// Each subtest starts from the state the previous one left, so a failure
+	// stops the run instead of producing misleading follow-on failures.
+	if !t.Run("mode B roll reaches Successful and saves the pinned version", func(t *testing.T) {
 		res, err := engine.Roll(ctx, req)
 		if err != nil {
 			t.Fatalf("Roll: %v", err)
@@ -219,9 +221,11 @@ func TestEmulatorAutoscalingUpdatePolicyPlumbing(t *testing.T) {
 		if len(g.SuspendedProcesses) != 0 {
 			t.Errorf("processes left suspended: %+v", g.SuspendedProcesses)
 		}
-	})
+	}) {
+		return
+	}
 
-	t.Run("a refresh started elsewhere is refused, not cancelled", func(t *testing.T) {
+	if !t.Run("a refresh started elsewhere is refused, not cancelled", func(t *testing.T) {
 		other, err := asg.StartInstanceRefresh(ctx, &autoscaling.StartInstanceRefreshInput{AutoScalingGroupName: aws.String(req.GroupName)})
 		if err != nil {
 			t.Fatalf("StartInstanceRefresh: %v", err)
@@ -260,7 +264,9 @@ func TestEmulatorAutoscalingUpdatePolicyPlumbing(t *testing.T) {
 		if !settled {
 			t.Fatalf("refresh %s did not reach a terminal status within 60s (last status %q, last error %v)", otherID, last, derr)
 		}
-	})
+	}) {
+		return
+	}
 
 	t.Run("timeout rolls back and the rollback settles", func(t *testing.T) {
 		short := req
