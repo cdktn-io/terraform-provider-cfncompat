@@ -150,6 +150,11 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 					"(the pre-signed PUT URL the custom resource handler writes its response to) when a " +
 					"cfncompat_custom_resource does not set its own `response_bucket`.",
 			},
+			"signal_bucket": schema.StringAttribute{
+				Optional: true,
+				Description: "Default S3 bucket for cfncompat_wait_condition_handle signals when a handle does not " +
+					"set its own `bucket`. Versioning must be Enabled. Keep it separate from `custom_resource_bucket`.",
+			},
 			"assume_role": schema.SingleNestedAttribute{
 				Optional:    true,
 				Description: "Configuration for assuming an IAM role prior to making AWS API calls.",
@@ -249,8 +254,9 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 						Description: "Override the default SNS service endpoint URL.",
 					},
 					"s3": schema.StringAttribute{
-						Optional:    true,
-						Description: "Override the default S3 service endpoint URL.",
+						Optional: true,
+						Description: "Override the default S3 service endpoint URL, used by cfncompat_custom_resource " +
+							"and the wait-condition resources (path-style addressing is used with an override).",
 					},
 					"sts": schema.StringAttribute{
 						Optional:    true,
@@ -259,7 +265,8 @@ func (p *CfncompatProvider) Schema(ctx context.Context, req provider.SchemaReque
 					"ec2": schema.StringAttribute{
 						Optional: true,
 						Description: "Override the default EC2 service endpoint URL, used by the " +
-							"cfncompat_availability_zones data source. The override applies to every region, " +
+							"cfncompat_availability_zones data source and by cfncompat_wait_condition to read an EC2 " +
+							"instance target's launch time. The override applies to every region, " +
 							"including one named by an explicit `region` argument on " +
 							"cfncompat_availability_zones -- the request is still signed for that region, but " +
 							"always sent to this endpoint.",
@@ -328,6 +335,7 @@ func (p *CfncompatProvider) Configure(ctx context.Context, req provider.Configur
 		ConfigErr:            configErr,
 		Region:               awsConfig.Region,
 		CustomResourceBucket: model.CustomResourceBucket.ValueString(),
+		SignalBucket:         model.SignalBucket.ValueString(),
 		Endpoints:            model.Endpoints.toEndpointsConfig(),
 	}
 
@@ -340,6 +348,8 @@ func (p *CfncompatProvider) Resources(ctx context.Context) []func() resource.Res
 	return []func() resource.Resource{
 		NewAutoscalingUpdatePolicyResource,
 		NewCustomResource,
+		NewWaitConditionHandleResource,
+		NewWaitConditionResource,
 	}
 }
 

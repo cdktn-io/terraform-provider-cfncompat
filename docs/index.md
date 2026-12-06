@@ -33,6 +33,11 @@ provider "cfncompat" {
   # Default S3 bucket used for cfncompat_custom_resource response transport
   # when a resource does not set its own response_bucket.
   # custom_resource_bucket = "my-cfncompat-responses"
+
+  # Default versioned S3 bucket for cfncompat_wait_condition_handle signals
+  # when a handle does not set its own bucket. Keep it separate from the
+  # custom-resource bucket.
+  # signal_bucket = "my-cfncompat-signals"
 }
 ```
 
@@ -56,6 +61,7 @@ provider "cfncompat" {
 - `secret_key` (String, Sensitive) The AWS secret key. Can also be sourced from the `AWS_SECRET_ACCESS_KEY` environment variable, or via a shared credentials file if `profile` is specified.
 - `shared_config_files` (List of String) Paths to shared config files. If not set, defaults to `~/.aws/config`.
 - `shared_credentials_files` (List of String) Paths to shared credentials files. If not set, defaults to `~/.aws/credentials`.
+- `signal_bucket` (String) Default S3 bucket for cfncompat_wait_condition_handle signals when a handle does not set its own `bucket`. Versioning must be Enabled. Keep it separate from `custom_resource_bucket`.
 - `skip_metadata_api_check` (Boolean) Skip the AWS EC2 Instance Metadata API check. Useful when running somewhere without a metadata API endpoint (setting to `true` prevents authenticating via IMDS).
 - `token` (String, Sensitive) Session token for temporary credentials, typically provided after identity federation or MFA login. Can also be sourced from the `AWS_SESSION_TOKEN` environment variable.
 
@@ -101,10 +107,10 @@ Optional:
 Optional:
 
 - `autoscaling` (String) Override the default EC2 Auto Scaling service endpoint URL, used by the cfncompat_autoscaling_update_policy resource (which also uses the ec2 override to resolve launch template versions).
-- `ec2` (String) Override the default EC2 service endpoint URL, used by the cfncompat_availability_zones data source. The override applies to every region, including one named by an explicit `region` argument on cfncompat_availability_zones -- the request is still signed for that region, but always sent to this endpoint.
+- `ec2` (String) Override the default EC2 service endpoint URL, used by the cfncompat_availability_zones data source and by cfncompat_wait_condition to read an EC2 instance target's launch time. The override applies to every region, including one named by an explicit `region` argument on cfncompat_availability_zones -- the request is still signed for that region, but always sent to this endpoint.
 - `lambda` (String) Override the default Lambda service endpoint URL.
 - `route53` (String) Override the default Route 53 service endpoint URL, used only by the AWS::Route53::HostedZone::Id existence check of the SSM parameter data sources.
-- `s3` (String) Override the default S3 service endpoint URL.
+- `s3` (String) Override the default S3 service endpoint URL, used by cfncompat_custom_resource and the wait-condition resources (path-style addressing is used with an override).
 - `secretsmanager` (String) Override the default Secrets Manager service endpoint URL, used by the cfncompat_secretsmanager_secret_value data source.
 - `sns` (String) Override the default SNS service endpoint URL.
 - `ssm` (String) Override the default Systems Manager (SSM) service endpoint URL, used by the cfncompat_ssm_parameter_value, cfncompat_ssm_parameter_list_value and cfncompat_ssm_secure_parameter_value data sources.

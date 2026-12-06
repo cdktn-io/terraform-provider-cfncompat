@@ -36,6 +36,7 @@ type providerModel struct {
 	NoProxy                types.String `tfsdk:"no_proxy"`
 	Insecure               types.Bool   `tfsdk:"insecure"`
 	CustomResourceBucket   types.String `tfsdk:"custom_resource_bucket"`
+	SignalBucket           types.String `tfsdk:"signal_bucket"`
 
 	AssumeRole                *providerAssumeRoleModel                `tfsdk:"assume_role"`
 	AssumeRoleWithWebIdentity *providerAssumeRoleWithWebIdentityModel `tfsdk:"assume_role_with_web_identity"`
@@ -141,6 +142,9 @@ type ProviderData struct {
 	// CustomResourceBucket is the default S3 bucket for custom-resource
 	// response transport; may be empty (resources fall back accordingly).
 	CustomResourceBucket string
+	// SignalBucket is the default versioned S3 bucket for wait-condition
+	// signals; may be empty.
+	SignalBucket string
 	// Endpoints holds the per-service endpoint URL overrides; may be zero.
 	Endpoints EndpointsConfig
 }
