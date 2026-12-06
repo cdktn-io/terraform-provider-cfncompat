@@ -535,7 +535,7 @@ resource "cfncompat_wait_condition" "asg" {
 
 // (7) Desired 2 at 50%%: one FAILURE is tolerated and one SUCCESS completes
 // the wait (required = 1 of 2). The check reads the key to prove the FAILURE
-// was stored before the SUCCESS. Not verified on AWS before this test.
+// was stored before the SUCCESS.
 func TestAccWaitCondition_autoScalingGroupPercent(t *testing.T) {
 	testAccSignalPreCheck(t)
 	name := acctest.RandomWithPrefix("cfncompat-rfc008")
