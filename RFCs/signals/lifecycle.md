@@ -87,21 +87,31 @@ or `ExpectError` steps; no `t` use off the test goroutine (`PreConfig` and check
 eventually consistent reads (bucket deletion) are polled; no instance has scale-in or termination
 protection, and the group has `force_delete`, so a failed step leaves a destroy that completes.
 
+## 3a. CloudFormation comparison (2026-12-06)
+
+Two real CloudFormation stacks in us-east-1, each an Auto Scaling group of t4g.nano instances with
+`CreationPolicy` (`Timeout` PT10M). Signals were sent with the `SignalResource` API, the call
+`cfn-signal --stack` makes, using instance ids as unique ids, once all instances were in service.
+Times are from the stack events.
+
+| Stack | Group | `Count` | Percent | Signals sent | CloudFormation |
+|---|---|---|---|---|---|
+| A | 2 | 2 | 50 | FAILURE, then SUCCESS 60 s later | "Received FAILURE signal" logged, still `CREATE_IN_PROGRESS` 60 s later; `CREATE_COMPLETE` under 1 s after the SUCCESS |
+| B | 4 | 1 | 50 | one SUCCESS | `CREATE_COMPLETE` under 1 s after the SUCCESS |
+
+So CloudFormation tolerates a FAILURE while the percentage can still be met, and does not take the
+percentage of the group's size. The provider does the same for both inputs (`required` 1 of 2, and
+1 of 1). One run each; both stacks were deleted afterwards.
+
 ## 4. Not verified
 
 After the 2026-12-06 run, still open:
 
-- **CloudFormation's own handling of a FAILURE under `MinSuccessfulInstancesPercent`.** The
-  provider tolerates one by design (RFC 008 §5), and `..._autoScalingGroupPercent` shows the
-  provider doing so on real AWS: Count 2 at 50%, one FAILURE stored before one SUCCESS, and the
-  wait succeeds. That is the only real-AWS case of a FAILURE under a percentage below 100;
-  `..._FullPercentFails` runs at 100%. Whether CloudFormation would also tolerate it is unknown: no
-  AWS document supports it (the `Count` text and `SignalResource` say a failure signal fails
-  creation) and no CloudFormation comparison stack was run. Also only in unit tests: FAILUREs that
-  make success impossible below 100%, and failure order other than FAILURE first.
-- Whether the percentage applies to `Count` or to the group's live size (the group test has Count =
-  desired = 2, which cannot tell them apart); whether 0% completes with no signal; the
-  tenth-of-a-percent rounding (50% of 2 does not exercise it). Unit tests only.
+- **Percentage cases not compared with CloudFormation** (§3a compared two): FAILUREs that make
+  success impossible below 100% (does CloudFormation fail at once?), failure order other than
+  FAILURE first, a `Count` equal to a group larger than 2 with fewer successes than instances
+  (complete at once, or at the timeout?), whether 0% completes with no signal, and the
+  tenth-of-a-percent rounding. Unit tests only.
 - OpenTofu on real AWS (the run was Terraform 1.17.0 only); the eight tests in one `go test`
   invocation; other regions, accounts, and private subnets reaching S3 through NAT or a gateway
   endpoint (the tests use default-subnet public IPs); Windows instances and the Windows `cfn-signal`.

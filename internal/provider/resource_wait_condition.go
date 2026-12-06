@@ -140,8 +140,8 @@ func (r *WaitConditionResource) Schema(_ context.Context, _ resource.SchemaReque
 						MarkdownDescription: "Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, " +
 							"0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, " +
 							"rounded to a tenth of a percent, reaches it (5 instances at 50 need 3). FAILURE signals fail the " +
-							"wait only once success is impossible: a design choice the AWS docs do not state (they say a " +
-							"failure signal fails creation). Not compared with CloudFormation.",
+							"wait only once success is impossible. The AWS docs do not state this, but CloudFormation did it " +
+							"in a comparison run (RFC 008 section 5).",
 						Validators: []validator.Int64{int64BetweenValidator{argument: "min_successful_instances_percent", min: 0, max: 100}},
 					},
 				},

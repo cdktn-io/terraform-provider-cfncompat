@@ -38,7 +38,7 @@ and `cfn-init` lines of user data is the bridge's job and not part of this RFC.
 | Signals use their own versioned bucket, separate from the custom-resource bucket; the provider refuses a bucket whose versioning is not `Enabled` | `signal_bucket` provider attribute; no fallback to `custom_resource_bucket`; `CreateHandle` |
 | The presigned URL is stored as Sensitive and never re-signed | handle `url`; Read and Update keep state |
 | The wait compares the URL's recorded expiry with its timeout and errors **before** waiting, naming both times; the check is on the URL, not on current credentials | the expiry recorded in the handle's key, read from `handle_id`; `Wait` pre-check |
-| `MinSuccessfulInstancesPercent` is in v1, rounding and FAILURE interaction from AWS docs, marked not verified against CloudFormation | `target.min_successful_instances_percent`; §5 (the FAILURE rule is the design's, not the docs': open question) |
+| `MinSuccessfulInstancesPercent` is in v1, rounding and FAILURE interaction from AWS docs, compared with CloudFormation for two cases (§5) | `target.min_successful_instances_percent`; §5 (the FAILURE rule is the design's, not the docs': open question) |
 | cfn-init metadata hosting is not in the provider (inline only, a bridge concern) | nothing here |
 
 ## 3. Schema as implemented
@@ -113,7 +113,7 @@ unit tests, as in the custom-resource engine.
   rewrites state only and carries `data`, `success_count` and `unique_ids` over. **Read** and
   **Delete** are no-ops.
 
-## 5. `MinSuccessfulInstancesPercent` (not verified against CloudFormation)
+## 5. `MinSuccessfulInstancesPercent` (compared with CloudFormation for two cases)
 
 The docs: "CloudFormation rounds to the nearest tenth of a percent. For example, if you create five
 instances with a minimum successful percentage of 50, three instances must signal success" [cited].
@@ -130,10 +130,11 @@ not mention failure signals; `SignalResource` says "A failure signal causes Clou
 immediately fail" [cited]. No AWS page found supports the tolerance. On real AWS the provider
 behaves as designed: `TestAccWaitCondition_autoScalingGroupPercent` (Count 2 at 50%, one FAILURE
 stored before one SUCCESS) succeeds and `..._FullPercentFails` (100%) fails on the FAILURE [aws].
-Whether CloudFormation itself tolerates the FAILURE stays open: no CloudFormation comparison stack
-was run (lifecycle.md §4). At 0%, `required` is 0 and the wait completes with no signal [reading].
-The percentage applies to `signal_count`, which the bridge sets from `ResourceSignal.Count`, not to
-the group's live size; the AWS run cannot tell the two apart (Count equals desired capacity).
+CloudFormation did the same in two comparison stacks on 2026-12-06 (lifecycle.md §3a) [aws]: with
+Count 2 at 50% on a group of 2 it logged the FAILURE, kept waiting, and completed on the SUCCESS;
+with Count 1 at 50% on a group of 4 it completed on one SUCCESS, so the percentage is not taken of
+the group's size. Not compared: FAILUREs beyond the tolerance, and a Count equal to a larger group
+(lifecycle.md §4). At 0%, `required` is 0 and the wait completes with no signal [reading].
 
 ## 6. Divergences from CloudFormation
 
