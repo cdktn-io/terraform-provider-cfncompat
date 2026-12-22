@@ -1,6 +1,12 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+DOCUMENTATION:
+
+* New guides: running CloudFormation custom resources, waiting for instances with `cfn-signal`, and rolling updates of Auto Scaling groups
+
 ## 0.4.0 (December 8, 2026)
 
 FEATURES:
