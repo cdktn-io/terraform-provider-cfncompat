@@ -23,6 +23,7 @@ Repo lives at `github.com/cdktn-io/terraform-provider-cfncompat`. The public Ter
 - `internal/provider/provider_test.go` — defines `testAccProtoV6ProviderFactories`, the shared provider factory acceptance tests use to spin up a `tfprotov6.ProviderServer` in-process.
 - `tools/tools.go` (separate module, build-tag `generate`) — pins the generator binaries (`hashicorp/copywrite`, `hashicorp/terraform-plugin-docs/cmd/tfplugindocs`) used by `make generate`. `go:generate` directives here drive: copyright header insertion, `terraform fmt` on `examples/`, and `tfplugindocs` doc generation into `docs/`.
 - `examples/{provider,resources,data-sources,functions}/` — example HCL used both as documentation and as the source `tfplugindocs` formats and embeds into `docs/`. Each resource/data source/function has its own directory (`examples/data-sources/cfncompat_pseudo_parameters/data-source.tf`, `examples/functions/join/function.tf`, ...); the file names are fixed by tfplugindocs' conventions.
+- `templates/guides/*.md.tmpl` — the user guides; `make generate` renders them to `docs/guides/`. Every other page uses tfplugindocs' built-in templates.
 
 ## Commands
 
