@@ -71,11 +71,11 @@ func (r *WaitConditionResource) Schema(_ context.Context, _ resource.SchemaReque
 			"until a cfncompat_wait_condition_handle has received enough cfn-signal SUCCESS signals.",
 		MarkdownDescription: "Polyfills [`AWS::CloudFormation::WaitCondition`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudformation-waitcondition.html) " +
 			"and, with `target`, the [`CreationPolicy`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html) " +
-			"`ResourceSignal` of an EC2 instance or Auto Scaling group. Create polls the handle's key until `signal_count` " +
+			"`ResourceSignal` of an EC2 instance or Auto Scaling group. Create polls the handle's key until enough " +
 			"SUCCESS signals with distinct `UniqueId`s have arrived, a FAILURE signal makes success impossible, or " +
 			"`timeout` passes. Make resources that must wait for the instance depend on this resource. See " +
 			"`RFCs/008-resource-signal-polyfill.md`.\n\n" +
-			"**Rules, as in CloudFormation.** The first signal per `UniqueId` counts and later ones are retransmissions. " +
+			"**Signal rules.** The first signal per `UniqueId` counts and later ones are retransmissions. " +
 			"A FAILURE fails the wait at once, unless an Auto Scaling group's `min_successful_instances_percent` still " +
 			"allows success. With a target, signals stored before the instance's launch time or the group's creation " +
 			"time are ignored.\n\n" +
@@ -105,7 +105,7 @@ func (r *WaitConditionResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:            true,
 				Computed:            true,
 				Default:             int64default.StaticInt64(1),
-				MarkdownDescription: "CloudFormation `Count`: SUCCESS signals required, at least 1. Defaults to 1.",
+				MarkdownDescription: "CloudFormation `Count`: SUCCESS signals required before applying any group percentage. Minimum and default 1.",
 				Validators:          []validator.Int64{int64AtLeastValidator{argument: "signal_count", min: 1}},
 			},
 			"timeout": schema.Int64Attribute{
@@ -139,9 +139,11 @@ func (r *WaitConditionResource) Schema(_ context.Context, _ resource.SchemaReque
 						Optional: true,
 						MarkdownDescription: "Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, " +
 							"0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, " +
-							"rounded to a tenth of a percent, reaches it (5 instances at 50 need 3). FAILURE signals fail the " +
-							"wait only once success is impossible. The AWS docs do not state this, but CloudFormation did it " +
-							"in a comparison run (RFC 008 section 5).",
+							"rounded half-up to a tenth of a percent, reaches the minimum. With `signal_count = 5` at 50%, " +
+							"3 successes are required. Scaling the group alone does not change this threshold. " +
+							"The provider fails on a FAILURE only when success becomes impossible. In one comparison " +
+							"with `Count = 2` at 50%, CloudFormation kept waiting after a FAILURE and completed on " +
+							"the next SUCCESS (RFC 008 §5).",
 						Validators: []validator.Int64{int64BetweenValidator{argument: "min_successful_instances_percent", min: 0, max: 100}},
 					},
 				},

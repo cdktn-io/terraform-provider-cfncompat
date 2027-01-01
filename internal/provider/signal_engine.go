@@ -263,8 +263,9 @@ func (r waitResult) UniqueIDs() []string {
 }
 
 // requiredSuccesses is the smallest success count whose share of count,
-// rounded half-up to a tenth of a percent, reaches pct. Reading of the
-// CreationPolicy docs; not verified on AWS.
+// rounded half-up to a tenth of a percent, reaches pct. The CloudFormation
+// comparison in RFCs/signals/lifecycle.md §3a supports Count as the
+// denominator but did not test rounding boundaries.
 func requiredSuccesses(count, pct int64) int64 {
 	if pct >= 100 {
 		return count

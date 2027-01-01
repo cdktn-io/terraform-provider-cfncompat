@@ -38,7 +38,7 @@ and `cfn-init` lines of user data is the bridge's job and not part of this RFC.
 | Signals use their own versioned bucket, separate from the custom-resource bucket; the provider refuses a bucket whose versioning is not `Enabled` | `signal_bucket` provider attribute; no fallback to `custom_resource_bucket`; `CreateHandle` |
 | The presigned URL is stored as Sensitive and never re-signed | handle `url`; Read and Update keep state |
 | The wait compares the URL's recorded expiry with its timeout and errors **before** waiting, naming both times; the check is on the URL, not on current credentials | the expiry recorded in the handle's key, read from `handle_id`; `Wait` pre-check |
-| `MinSuccessfulInstancesPercent` is in v1, rounding and FAILURE interaction from AWS docs, compared with CloudFormation for two cases (§5) | `target.min_successful_instances_percent`; §5 (the FAILURE rule is the design's, not the docs': open question) |
+| `MinSuccessfulInstancesPercent` is in v1. AWS documents rounding. The provider design defines failure tolerance | `target.min_successful_instances_percent`. See [§5](#5-minsuccessfulinstancespercent-compared-with-cloudformation-for-two-cases) for the rule and two CloudFormation comparisons |
 | cfn-init metadata hosting is not in the provider (inline only, a bridge concern) | nothing here |
 
 ## 3. Schema as implemented
@@ -105,8 +105,8 @@ unit tests, as in the custom-resource engine.
   bytes, invalid JSON, a `Status` other than `SUCCESS`/`FAILURE`, or a `UniqueId` outside 1-64
   characters [cited] is ignored with a warning. The first signal per `UniqueId` counts [cited]. (4)
   After **each** counted signal, in arrival order: succeed at `required` successes; fail when failures
-  exceed `signal_count - required`. So a FAILURE stored before the last needed SUCCESS fails the wait
-  even when one poll sees both. Fail at the timeout with "received s of N"; on Ctrl-C return the
+  exceed `signal_count - required`. If a FAILURE crosses that limit, a later SUCCESS cannot rescue
+  the wait even in the same poll. Fail at the timeout with "received s of N". On Ctrl-C return the
   context error. S3 errors back off up to 30 s; `AccessDenied`, `NoSuchBucket`, `ExpiredToken`,
   `InvalidAccessKeyId`, `SignatureDoesNotMatch` and `AllAccessDisabled` fail at once.
 - **Wait Create on failure writes no state**, as a failed custom-resource Create does. **Update**
@@ -138,10 +138,11 @@ the group's size. Not compared: FAILUREs beyond the tolerance, and a Count equal
 
 ## 6. Divergences from CloudFormation
 
-1. **No rollback.** A FAILURE or timeout fails the apply and writes no wait state, but the target
+1. **No rollback.** Exceeding the failure allowance or timing out fails the apply and writes no wait state, but the target
    stays; CloudFormation deletes it. The error names the target and suggests `-replace`.
-2. **Re-apply counts old signals.** Signals since the target's launch count again, so a late success
-   passes and a recorded FAILURE fails again until the target is replaced.
+2. **Re-apply counts old signals.** The wait replays signals since the target's launch in order.
+   A late SUCCESS can satisfy a timed-out wait. With unchanged inputs, failures that exceeded the
+   allowance end the wait again before a later SUCCESS can count.
 3. **The URL expires with its signing session**, so a short CI session gives a short window. The
    wait refuses to start rather than wait for signals that S3 would refuse.
 4. **Signals land in your bucket.** The instance needs a route to S3 (NAT or a gateway endpoint),
