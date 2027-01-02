@@ -3,17 +3,17 @@
 page_title: "cfncompat_wait_condition Resource - cfncompat"
 subcategory: ""
 description: |-
-  Polyfills AWS::CloudFormation::WaitCondition https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudformation-waitcondition.html and, with target, the CreationPolicy https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html ResourceSignal of an EC2 instance or Auto Scaling group. Create polls the handle's key until signal_count SUCCESS signals with distinct UniqueIds have arrived, a FAILURE signal makes success impossible, or timeout passes. Make resources that must wait for the instance depend on this resource. See RFCs/008-resource-signal-polyfill.md.
-  Rules, as in CloudFormation. The first signal per UniqueId counts and later ones are retransmissions. A FAILURE fails the wait at once, unless an Auto Scaling group's min_successful_instances_percent still allows success. With a target, signals stored before the instance's launch time or the group's creation time are ignored.
+  Polyfills AWS::CloudFormation::WaitCondition https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudformation-waitcondition.html and, with target, the CreationPolicy https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html ResourceSignal of an EC2 instance or Auto Scaling group. Create polls the handle's key until enough SUCCESS signals with distinct UniqueIds have arrived, a FAILURE signal makes success impossible, or timeout passes. Make resources that must wait for the instance depend on this resource. See RFCs/008-resource-signal-polyfill.md.
+  Signal rules. The first signal per UniqueId counts and later ones are retransmissions. A FAILURE fails the wait at once, unless an Auto Scaling group's min_successful_instances_percent still allows success. With a target, signals stored before the instance's launch time or the group's creation time are ignored.
   Differences from CloudFormation. A failed or timed-out Create writes no state and errors, but the target stays (Terraform has no rollback); the next apply waits again and signals the target already sent still count, so replace the target to retry it. Before polling, the wait refuses to start when the handle's URL expires before the timeout would end. signal_count is CloudFormation's Count (count is a Terraform meta-argument). Changing signal_count, timeout or the percentage only updates state, because CloudFormation applies a creation policy only on create; destroy is a no-op.
   IAM for the Terraform runner: s3:ListBucketVersions on the bucket and s3:GetObjectVersion on the key; with a target also ec2:DescribeInstances or autoscaling:DescribeAutoScalingGroups.
 ---
 
 # cfncompat_wait_condition (Resource)
 
-Polyfills [`AWS::CloudFormation::WaitCondition`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudformation-waitcondition.html) and, with `target`, the [`CreationPolicy`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html) `ResourceSignal` of an EC2 instance or Auto Scaling group. Create polls the handle's key until `signal_count` SUCCESS signals with distinct `UniqueId`s have arrived, a FAILURE signal makes success impossible, or `timeout` passes. Make resources that must wait for the instance depend on this resource. See `RFCs/008-resource-signal-polyfill.md`.
+Polyfills [`AWS::CloudFormation::WaitCondition`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudformation-waitcondition.html) and, with `target`, the [`CreationPolicy`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-creationpolicy.html) `ResourceSignal` of an EC2 instance or Auto Scaling group. Create polls the handle's key until enough SUCCESS signals with distinct `UniqueId`s have arrived, a FAILURE signal makes success impossible, or `timeout` passes. Make resources that must wait for the instance depend on this resource. See `RFCs/008-resource-signal-polyfill.md`.
 
-**Rules, as in CloudFormation.** The first signal per `UniqueId` counts and later ones are retransmissions. A FAILURE fails the wait at once, unless an Auto Scaling group's `min_successful_instances_percent` still allows success. With a target, signals stored before the instance's launch time or the group's creation time are ignored.
+**Signal rules.** The first signal per `UniqueId` counts and later ones are retransmissions. A FAILURE fails the wait at once, unless an Auto Scaling group's `min_successful_instances_percent` still allows success. With a target, signals stored before the instance's launch time or the group's creation time are ignored.
 
 **Differences from CloudFormation.** A failed or timed-out Create writes no state and errors, but the target stays (Terraform has no rollback); the next apply waits again and signals the target already sent still count, so replace the target to retry it. Before polling, the wait refuses to start when the handle's URL expires before the timeout would end. `signal_count` is CloudFormation's `Count` (`count` is a Terraform meta-argument). Changing `signal_count`, `timeout` or the percentage only updates state, because CloudFormation applies a creation policy only on create; destroy is a no-op.
 
@@ -77,7 +77,7 @@ output "setup_data" {
 
 ### Optional
 
-- `signal_count` (Number) CloudFormation `Count`: SUCCESS signals required, at least 1. Defaults to 1.
+- `signal_count` (Number) CloudFormation `Count`: SUCCESS signals required before applying any group percentage. Minimum and default 1.
 - `target` (Attributes) The resource whose CreationPolicy this is. Omit for a plain WaitCondition. Adding, removing or changing `type` or `id` replaces the wait. (see [below for nested schema](#nestedatt--target))
 - `timeout` (Number) Seconds to wait, 1-43200 (CloudFormation's 12-hour maximum). Defaults to 300 (`PT5M`, the CreationPolicy default).
 
@@ -98,4 +98,4 @@ Required:
 
 Optional:
 
-- `min_successful_instances_percent` (Number) Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, 0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, rounded to a tenth of a percent, reaches it (5 instances at 50 need 3). FAILURE signals fail the wait only once success is impossible. The AWS docs do not state this, but CloudFormation did it in a comparison run (RFC 008 section 5).
+- `min_successful_instances_percent` (Number) Auto Scaling groups only: `AutoScalingCreationPolicy.MinSuccessfulInstancesPercent`, 0-100, default 100. Success needs the smallest number of signals whose share of `signal_count`, rounded half-up to a tenth of a percent, reaches the minimum. With `signal_count = 5` at 50%, 3 successes are required. Scaling the group alone does not change this threshold. The provider fails on a FAILURE only when success becomes impossible. In one comparison with `Count = 2` at 50%, CloudFormation kept waiting after a FAILURE and completed on the next SUCCESS (RFC 008 §5).

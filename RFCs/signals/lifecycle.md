@@ -4,14 +4,19 @@ Companion to [`../008-resource-signal-polyfill.md`](../008-resource-signal-polyf
 
 ## 1. Lifecycle against CloudFormation
 
+The **failure allowance** is the number of FAILURE signals the wait can tolerate.
+Subtract the number of required successes from `signal_count`. For example, with
+`signal_count = 5` at 50%, the wait needs three successes. It can tolerate two
+failures, but a third failure ends the wait.
+
 | Event | CloudFormation | cfncompat |
 |---|---|---|
 | N successes before the timeout | resource `CREATE_COMPLETE`, dependents proceed | wait Create succeeds; dependents proceed through `depends_on` on the wait |
-| FAILURE signal | `CREATE_FAILED`; the stack rolls back and deletes the instance | wait Create errors, no wait state; the target **stays** (Terraform has no rollback); the error names it and suggests `-replace` |
-| FAILURE in a group with a percentage below 100 | not documented for the percentage; the `Count` text and `SignalResource` say a failure signal fails creation [cited] | the wait fails only once `failures > signal_count - required` (the binding design's rule, not the docs'; open question, §4) |
-| FAILURE stored before the last needed SUCCESS | fails at the FAILURE | fails: signals are judged one at a time in arrival order, even within one poll |
-| Timeout | as FAILURE | as FAILURE; the error says "received s of N required success signals" and to check the route to S3, and lists ignored signals |
-| Re-apply after a failure | new stack, new instance | the wait is created again; signals since the target's launch count, so a late success passes and a recorded FAILURE fails again until the target is replaced |
+| FAILURE when every signal is required | `CREATE_FAILED` for an instance, then rollback deletes it | the first FAILURE ends Create with an error and no wait state. The target **stays** (Terraform has no rollback). The error names it and suggests `-replace` |
+| FAILURE in a group below 100% | at `Count = 2` and 50%, creation continued after one FAILURE and completed on SUCCESS ([§3a](#3a-cloudformation-comparison-2026-12-06)). See §4 for untested cases | the wait fails when `failures > signal_count - required`. Even below 100%, every signal may be required, as with `signal_count = 1` at 50% |
+| FAILURE stored before the last needed SUCCESS | §3a tested one tolerated FAILURE first, not other orders (§4) | even within one poll, the provider processes signals in arrival order. The earlier FAILURE ends the wait only if it exceeds the failure allowance |
+| Timeout | creation fails and the stack rolls back | Create errors with no wait state and the target stays. The error says "received s of N required success signals" and to check the route to S3, and lists ignored signals |
+| Re-apply after a failed wait | new stack, new instance | the new wait replays signals since the target's launch in order. A late SUCCESS can satisfy a timed-out wait. With unchanged inputs, failures that already exceeded the allowance end the wait again before later successes count |
 | Target replaced | new physical resource; the creation policy applies again | the target id is unknown at plan, so the wait is replaced; the bridge's `generation` hash replaces the handle too, so the new instance gets a new URL |
 | Target updated in place | no wait | no wait |
 | `Count`, `Timeout` or percentage changed alone | nothing (creation policy) | state-only update |
