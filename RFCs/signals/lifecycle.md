@@ -4,6 +4,11 @@ Companion to [`../008-resource-signal-polyfill.md`](../008-resource-signal-polyf
 
 ## 1. Lifecycle against CloudFormation
 
+The **failure allowance** is the number of FAILURE signals the wait can tolerate.
+Subtract the number of required successes from `signal_count`. For example, with
+`signal_count = 5` at 50%, the wait needs three successes. It can tolerate two
+failures, but a third failure ends the wait.
+
 | Event | CloudFormation | cfncompat |
 |---|---|---|
 | N successes before the timeout | resource `CREATE_COMPLETE`, dependents proceed | wait Create succeeds; dependents proceed through `depends_on` on the wait |
